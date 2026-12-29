@@ -1,0 +1,126 @@
+"""Persistent SQLite cache keyed by (review_id, task, model_name, text_hash).
+
+Cache statuses:
+  A1 - cached result exists, skip entirely
+  A2 - cached result valid, reuse without API call
+  A3 - not cached or text changed (hash differs), send to enrichment
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger("enrich.cache")
+
+
+def _text_hash(text: str | None) -> str:
+    """Stable SHA-256 hash of review text for change detection."""
+    if text is None:
+        text = ""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+class EnrichCache:
+    """SQLite-backed persistent cache for enrichment results."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _init_db(self) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS enrich_cache (
+                    review_id TEXT NOT NULL,
+                    task TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    text_hash TEXT NOT NULL,
+                    result_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'valid',
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (review_id, task, model_name, text_hash)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_cache_lookup "
+                "ON enrich_cache(review_id, task, model_name, text_hash)"
+            )
+            conn.commit()
+
+    def lookup(
+        self, review_id: str, task: str, model_name: str, text: str | None
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Look up a cached result.
+
+        Returns (status, result):
+          - ("A1", None) if cached and valid (skip entirely)
+          - ("A2", result_dict) if cached valid (reuse)
+          - ("A3", None) if not cached or text hash changed (needs enrichment)
+        """
+        h = _text_hash(text)
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT result_json, status FROM enrich_cache
+                WHERE review_id = ? AND task = ? AND model_name = ?
+                  AND text_hash = ?
+                """,
+                (review_id, task, model_name, h),
+            ).fetchone()
+
+        if row is None:
+            return "A3", None
+        result_json, status = row
+        if status != "valid":
+            return "A3", None
+        try:
+            result = json.loads(result_json)
+        except json.JSONDecodeError:
+            return "A3", None
+        return "A2", result
+
+    def store(
+        self,
+        review_id: str,
+        task: str,
+        model_name: str,
+        text: str | None,
+        result: dict[str, Any],
+        status: str = "valid",
+    ) -> None:
+        """Store an enrichment result in the cache."""
+        h = _text_hash(text)
+        now = datetime.now(timezone.utc).isoformat()
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO enrich_cache
+                (review_id, task, model_name, text_hash, result_json, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    review_id,
+                    task,
+                    model_name,
+                    h,
+                    json.dumps(result, ensure_ascii=False),
+                    status,
+                    now,
+                ),
+            )
+            conn.commit()
+
+    def count_cached(self) -> int:
+        """Return total number of cached entries."""
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute("SELECT COUNT(*) FROM enrich_cache").fetchone()
+            return row[0] if row else 0
