@@ -83,7 +83,7 @@ def _enrich_row(
         result: dict[str, Any] | None = None
 
         if task == "sentiment":
-            # Local model - no API call
+            # Local model - no API call, raises RuntimeError if deps missing
             result = sentiment_model.predict(text)
             # Validate immediately
             is_valid, cleaned = validate_sentiment(
@@ -109,63 +109,78 @@ def _enrich_row(
             result = cleaned
             model_name_used = config.local_sentiment_model
 
-        elif task in ("language", "topics"):
+        elif task == "language_and_topics":
+            # Single merged Gemini call returns language + topics
             if gemini is None:
-                logger.error("Gemini client not available for task %s", task)
-                enriched[task] = None
-                continue
+                raise RuntimeError(
+                    "Gemini client unavailable — cannot enrich language_and_topics. "
+                    "Install google-generativeai and set GOOGLE_API_KEY."
+                )
 
-            labels = (
-                config.language_labels if task == "language"
-                else config.topic_labels
+            # Call Gemini once per row (batched internally for pilot efficiency)
+            batch_results = gemini.enrich_batch(
+                [text],
+                config.language_labels,
+                config.topic_labels,
+                config.allow_language_other,
             )
-
-            # Call Gemini (batched internally, single call here)
-            batch_results = gemini.enrich_batch([text], task, labels)
             result = batch_results[0] if batch_results else None
 
-            # Validate
-            if task == "language":
-                is_valid, cleaned = validate_language(
-                    result, set(config.language_labels)
+            # Validate language
+            lang_valid, lang_cleaned = validate_language(
+                result, set(config.language_labels)
+                | ({"other"} if config.allow_language_other else set())
+            )
+            # Validate topics
+            topics_valid, topics_cleaned = validate_topics(
+                result, set(config.topic_labels)
+            )
+
+            if not lang_valid or not topics_valid:
+                # Retry once with a fresh Gemini call
+                logger.warning(
+                    "language_and_topics validation failed for %s, retrying", review_id
                 )
-            else:
-                is_valid, cleaned = validate_topics(
+                batch_results = gemini.enrich_batch(
+                    [text],
+                    config.language_labels,
+                    config.topic_labels,
+                    config.allow_language_other,
+                )
+                result = batch_results[0] if batch_results else None
+                lang_valid, lang_cleaned = validate_language(
+                    result,
+                    set(config.language_labels)
+                    | ({"other"} if config.allow_language_other else set()),
+                )
+                topics_valid, topics_cleaned = validate_topics(
                     result, set(config.topic_labels)
                 )
 
-            if not is_valid:
-                # Retry once
-                logger.warning(
-                    "%s validation failed for %s, retrying", task, review_id
-                )
-                batch_results = gemini.enrich_batch([text], task, labels)
-                result = batch_results[0] if batch_results else None
-                if task == "language":
-                    is_valid, cleaned = validate_language(
-                        result, set(config.language_labels)
-                    )
-                else:
-                    is_valid, cleaned = validate_topics(
-                        result, set(config.topic_labels)
-                    )
-
-            if not is_valid:
+            if not lang_valid or not topics_valid:
                 quarantine.add(
                     review_id, task, model_name, result,
-                    f"{task} validation failed after retry",
+                    "language_and_topics validation failed after retry",
                     source_row=row.to_dict(),
                 )
                 enriched[task] = None
                 continue
-            result = cleaned
+
+            # Merge validated language + topics into one result
+            result = {
+                "language": lang_cleaned["language"],
+                "language_confidence": lang_cleaned["confidence"],
+                "topics": topics_cleaned["topics"],
+                "topics_confidence": topics_cleaned["confidence"],
+                "model": config.model,
+            }
             model_name_used = config.model
 
         else:
             logger.warning("Unknown task: %s", task)
             continue
 
-        # Store valid result in cache
+        # Store valid result in cache (only "valid" status stored)
         cache.store(
             review_id, task, model_name_used, text, result, status="valid"
         )
@@ -198,8 +213,20 @@ def main() -> None:
     parser.add_argument(
         "--batch-size",
         type=int,
-        default=10,
-        help="Gemini batch size",
+        default=25,
+        help="Gemini batch size (default 25 for pilot)",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Limit total rows to enrich (first N rows)",
+    )
+    parser.add_argument(
+        "--pilot-per-app",
+        type=int,
+        default=None,
+        help="Stratified pilot: N rows per TEL app (e.g., 50 per app = 200 rows)",
     )
     args = parser.parse_args()
 
@@ -211,25 +238,27 @@ def main() -> None:
     staging_path = args.staging_dir / "reviews_canonical.parquet"
     df = _load_staging(staging_path)
 
-    # 3. Initialize components
-    cache = EnrichCache(config.cache_path)
-    sentiment_model = LocalSentiment(config.local_sentiment_model)
-
-    api_key = None  # Will use GOOGLE_API_KEY env var
-    try:
-        gemini = GeminiClient(
-            model=config.model,
-            rpm=config.rpm,
-            rpd=config.rpd,
-            api_key=api_key,
+    # 3. Optional stratified pilot sampling (before cache lookup)
+    if args.pilot_per_app is not None:
+        pilot_indices: list[int] = []
+        for pkg in config.package_ids:
+            pkg_rows = df[df["package_id"] == pkg]
+            n = min(args.pilot_per_app, len(pkg_rows))
+            if n > 0:
+                pilot_indices.extend(pkg_rows.head(n).index.tolist())
+        df = df.loc[pilot_indices].copy()
+        logger.info(
+            "Stratified pilot: %d rows (%d per app max across %d TEL apps)",
+            len(df), args.pilot_per_app, len(config.package_ids),
         )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Gemini client unavailable: %s", exc)
-        gemini = None
+    elif args.limit is not None:
+        df = df.head(args.limit).copy()
+        logger.info("Row limit applied: %d rows", len(df))
 
+    # 4. Determine uncached rows (A3) — uses cache only, no model needed
+    cache = EnrichCache(config.cache_path)
     quarantine = Quarantine(config.quarantine_path)
 
-    # 4. Determine uncached rows (A3)
     uncached_indices = []
     for idx, row in df.iterrows():
         review_id = str(row["review_id"])
@@ -262,14 +291,27 @@ def main() -> None:
         logger.error("Daily request limit would be exceeded. Aborting.")
         sys.exit(1)
 
-    if args.dry_run or uncached_count == 0:
-        if args.dry_run:
-            logger.info("Dry-run complete. No enrichment performed.")
-        else:
-            logger.info("No uncached rows. Nothing to enrich.")
+    if args.dry_run:
+        logger.info("Dry-run complete. No enrichment performed.")
         return
 
-    # 6. Enrich uncached rows
+    if uncached_count == 0:
+        logger.info("No uncached rows. Nothing to enrich.")
+        return
+
+    # 6. Initialize models (only when actually enriching)
+    # Local sentiment raises RuntimeError if transformers/torch missing
+    sentiment_model = LocalSentiment(config.local_sentiment_model)
+
+    api_key = None  # Will use GOOGLE_API_KEY env var
+    gemini = GeminiClient(
+        model=config.model,
+        rpm=config.rpm,
+        rpd=config.rpd,
+        api_key=api_key,
+    )
+
+    # 7. Enrich uncached rows
     logger.info("Starting enrichment of %d rows...", uncached_count)
     enriched_rows: list[dict[str, Any]] = []
 

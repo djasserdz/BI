@@ -14,26 +14,26 @@ def estimate(
     tasks: list[str],
     rpm: int,
     rpd: int,
-    batch_size: int = 10,
+    batch_size: int = 25,
 ) -> dict[str, Any]:
     """Estimate requests and runtime for enrichment.
 
     Args:
         uncached_count: number of rows needing enrichment (A3)
-        tasks: list of tasks (sentiment, language, topics)
+        tasks: list of tasks (sentiment, language_and_topics)
         rpm: requests per minute limit
         rpd: requests per day limit
-        batch_size: number of texts per Gemini batch call
+        batch_size: number of texts per Gemini batch call (default 25 for pilot)
 
     Returns:
         dict with estimated requests, minutes, hours, and feasibility
     """
     # Sentiment is local (free, no API calls)
-    # Language and topics use Gemini (batched)
-    remote_tasks = [t for t in tasks if t in ("language", "topics")]
+    # language_and_topics uses Gemini (batched, single merged call per batch)
+    remote_tasks = [t for t in tasks if t == "language_and_topics"]
     num_remote_tasks = len(remote_tasks)
 
-    # Gemini calls are batched: ceil(uncached / batch_size) per remote task
+    # Gemini calls are batched: ceil(uncached / batch_size) per remote task (1 merged task)
     batches_per_task = (
         math.ceil(uncached_count / batch_size) if uncached_count > 0 else 0
     )
@@ -75,5 +75,5 @@ def print_estimate(est: dict[str, Any]) -> None:
     print(f"RPM limit: {est['rpm']}, RPD limit: {est['rpd']}")
     print(f"Estimated runtime: {est['estimated_minutes']} min ({est['estimated_hours']} h)")
     print(f"Daily limit feasible: {'YES' if est['daily_feasible'] else 'NO'}")
-    print(f"Local sentiment: free (no API calls)")
+    print(f"Local sentiment: local (transformers required, no API calls)")
     print("=" * 60)

@@ -16,6 +16,13 @@ class EnrichConfig:
         with self.config_path.open("r", encoding="utf-8") as f:
             raw = yaml.safe_load(f)
 
+        self.package_ids: list[str] = [
+            a["id"] for a in raw.get("apps", []) if "id" in a
+        ]
+        self.app_names: dict[str, str] = {
+            a["id"]: a.get("name", a["id"]) for a in raw.get("apps", []) if "id" in a
+        }
+
         enrich = raw.get("enrich", {})
         if not enrich:
             raise ValueError("No 'enrich' section in config/tel_apps.yaml")
@@ -26,6 +33,7 @@ class EnrichConfig:
         )
         self.rpm: int = int(enrich.get("rpm", 15))
         self.rpd: int = int(enrich.get("rpd", 1500))
+        self.batch_size: int = int(enrich.get("batch_size", 25))
         self.cache_path: Path = Path(enrich.get("cache_path", "data/enrich_cache.sqlite"))
         self.quarantine_path: Path = Path(
             enrich.get("quarantine_path", "data/quarantined")
@@ -41,13 +49,17 @@ class EnrichConfig:
             ["network", "billing", "ui_ux", "customer_service", "features", "other"],
         )
         self.sentiment_labels: list[str] = enrich.get(
-            "sentiment_labels", ["pos", "neu", "neg"]
+            "sentiment_labels", ["negative", "neutral", "positive"]
         )
         self.language_labels: list[str] = enrich.get(
-            "language_labels", ["ar", "fr", "en"]
+            "language_labels",
+            ["darija_ar", "darija_lat", "ar_msa", "fr", "en"],
         )
+        self.allow_language_other: bool = bool(enrich.get("allow_language_other", False))
 
-        self.tasks: list[str] = ["sentiment", "language", "topics"]
+        # Remote Gemini task: single merged call returns language + topics
+        self.remote_task: str = "language_and_topics"
+        self.tasks: list[str] = ["sentiment", "language_and_topics"]
 
     def __repr__(self) -> str:
         return (

@@ -48,6 +48,7 @@ enrich:
   local_sentiment_model: alger-ia/dziribert_sentiment
   rpm: 15
   rpd: 1500
+  batch_size: 25
   cache_path: data/enrich_cache.sqlite
   quarantine_path: data/quarantined
   staging_path: data/staging/reviews_canonical.parquet
@@ -60,11 +61,14 @@ enrich:
     - features
     - other
   sentiment_labels:
-    - pos
-    - neu
-    - neg
+    - negative
+    - neutral
+    - positive
   language_labels:
-    - ar
+    - darija_ar
+    - darija_lat
+    - ar_msa
     - fr
     - en
+  allow_language_other: false
 

@@ -7,8 +7,8 @@ from typing import Any
 
 logger = logging.getLogger("enrich.validate")
 
-SENTIMENT_LABELS = {"pos", "neu", "neg"}
-LANGUAGE_LABELS = {"ar", "fr", "en"}
+SENTIMENT_LABELS = {"negative", "neutral", "positive"}
+LANGUAGE_LABELS = {"darija_ar", "darija_lat", "ar_msa", "fr", "en"}
 
 
 def validate_sentiment(

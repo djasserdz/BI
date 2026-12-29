@@ -97,7 +97,16 @@ class EnrichCache:
         result: dict[str, Any],
         status: str = "valid",
     ) -> None:
-        """Store an enrichment result in the cache."""
+        """Store an enrichment result in the cache.
+
+        Only stores validated `ok` results. Never stores fallback/error/quarantined rows.
+        """
+        if status != "valid":
+            logger.warning(
+                "Refusing to cache non-valid status=%s for review=%s task=%s",
+                status, review_id, task,
+            )
+            return
         h = _text_hash(text)
         now = datetime.now(timezone.utc).isoformat()
         with sqlite3.connect(self.db_path) as conn:

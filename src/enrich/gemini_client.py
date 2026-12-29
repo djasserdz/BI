@@ -98,38 +98,38 @@ class GeminiClient:
         return None
 
     def enrich_batch(
-        self, texts: list[str], task: str, labels: list[str]
+        self,
+        texts: list[str],
+        language_labels: list[str],
+        topic_labels: list[str],
+        allow_language_other: bool = False,
     ) -> list[dict[str, Any] | None]:
-        """Enrich a batch of texts for a given task.
+        """Enrich a batch of texts with language + topics in a single Gemini call.
 
         Args:
             texts: list of review texts
-            task: one of "language" or "topics"
-            labels: allowed labels for the task
+            language_labels: allowed language labels
+            topic_labels: allowed TEL topic labels
+            allow_language_other: whether to allow "other" as a language
 
         Returns:
-            list of dicts or None per text
+            list of dicts with keys: language, topics, confidence (or None per text)
         """
-        if task == "language":
-            label_list = ", ".join(f'"{l}"' for l in labels)
-            prompt = (
-                f"Detect the language of each text below. "
-                f"Allowed languages: {label_list}. "
-                f"For each text, output exactly one JSON object per line with keys: "
-                f"'language' (one of {label_list}), 'confidence' (0-1 float). "
-                f"Texts:\n" + "\n".join(f"{i+1}. {t[:500]}" for i, t in enumerate(texts))
-            )
-        elif task == "topics":
-            label_list = ", ".join(f'"{l}"' for l in labels)
-            prompt = (
-                f"Classify each text below into one or more telecom (TEL) topics. "
-                f"Allowed topics: {label_list}. "
-                f"For each text, output exactly one JSON object per line with keys: "
-                f"'topics' (list of allowed topic strings), 'confidence' (0-1 float). "
-                f"Texts:\n" + "\n".join(f"{i+1}. {t[:500]}" for i, t in enumerate(texts))
-            )
-        else:
-            raise ValueError(f"Unsupported Gemini task: {task}")
+        lang_list = ", ".join(f'"{l}"' for l in language_labels)
+        if allow_language_other:
+            lang_list += ', "other"'
+        topic_list = ", ".join(f'"{l}"' for l in topic_labels)
+
+        prompt = (
+            f"For each text below, detect its language and classify into TEL topics. "
+            f"Allowed languages: {lang_list}. "
+            f"Allowed topics: {topic_list}. "
+            f"For each text, output exactly one JSON object per line with keys: "
+            f"'language' (one allowed language string), 'topics' (list of allowed topic strings), "
+            f"'confidence' (0-1 float). "
+            f"Texts:\n"
+            + "\n".join(f"{i+1}. {t[:500]}" for i, t in enumerate(texts))
+        )
 
         response_text = self._call_with_backoff(prompt)
         if response_text is None:
