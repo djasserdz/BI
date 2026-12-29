@@ -68,26 +68,74 @@ class LocalSentiment:
         Returns:
             dict with keys: sentiment (negative/neutral/positive), confidence (float), model (str)
         """
-        result: dict[str, Any] = {
+        return self.predict_batch([text])[0] if text else {
             "sentiment": "neutral",
             "confidence": 0.0,
             "model": self.model_name,
             "error": None,
         }
 
-        if not text or not text.strip():
-            return result
+    def predict_batch(
+        self, texts: list[str | None], batch_size: int = 32
+    ) -> list[dict[str, Any]]:
+        """Predict sentiment for a batch of texts.
 
-        try:
-            output = self._pipeline(text[:512])
-            if isinstance(output, list) and len(output) > 0:
-                pred = output[0]
-                label = str(pred.get("label", "neutral"))
-                score = float(pred.get("score", 0.0))
-                result["sentiment"] = _LABEL_MAP.get(label, "neutral")
-                result["confidence"] = score
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Local sentiment inference failed: %s", exc)
-            result["error"] = str(exc)
+        Args:
+            texts: list of text strings (or None for empty)
+            batch_size: number of texts per model call
 
-        return result
+        Returns:
+            list of dicts with keys: sentiment, confidence, model, error
+        """
+        results: list[dict[str, Any]] = []
+
+        # Process in chunks of batch_size
+        for i in range(0, len(texts), batch_size):
+            chunk = texts[i : i + batch_size]
+
+            # Identify non-empty texts and their positions
+            non_empty_positions: list[int] = []
+            non_empty_texts: list[str] = []
+            for j, t in enumerate(chunk):
+                if t and t.strip():
+                    non_empty_positions.append(j)
+                    non_empty_texts.append(t.strip())
+
+            # Default all to neutral
+            chunk_results: list[dict[str, Any]] = [
+                {
+                    "sentiment": "neutral",
+                    "confidence": 0.0,
+                    "model": self.model_name,
+                    "error": None,
+                }
+            ] * len(chunk)
+
+            if non_empty_texts:
+                try:
+                    outputs = self._pipeline([t[:512] for t in non_empty_texts])
+                    if not isinstance(outputs, list):
+                        outputs = [outputs]
+
+                    for pos, pred in zip(non_empty_positions, outputs):
+                        label = str(pred.get("label", "neutral"))
+                        score = float(pred.get("score", 0.0))
+                        chunk_results[pos] = {
+                            "sentiment": _LABEL_MAP.get(label, "neutral"),
+                            "confidence": score,
+                            "model": self.model_name,
+                            "error": None,
+                        }
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Local sentiment batch inference failed: %s", exc)
+                    for pos in non_empty_positions:
+                        chunk_results[pos] = {
+                            "sentiment": "neutral",
+                            "confidence": 0.0,
+                            "model": self.model_name,
+                            "error": str(exc),
+                        }
+
+            results.extend(chunk_results)
+
+        return results

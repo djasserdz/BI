@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import logging
 import sys
+import time
 from typing import Any
 from pathlib import Path
 
@@ -39,154 +40,219 @@ def _load_staging(staging_path: Path) -> pd.DataFrame:
     return df
 
 
-def _enrich_row(
-    row: pd.Series,
+def _enrich_sentiment_batch(
+    rows: list[tuple[int, pd.Series]],
     cache: EnrichCache,
     sentiment_model: LocalSentiment,
-    gemini: GeminiClient | None,
     config: EnrichConfig,
     quarantine: Quarantine,
-) -> dict[str, Any]:
-    """Enrich a single review row with A1/A2/A3 cache logic.
+) -> dict[int, dict[str, Any]]:
+    """Enrich sentiment for a batch of rows.
 
-    Returns a dict with enrichment fields or None if all tasks quarantined.
+    Returns dict mapping row index -> sentiment result dict.
     """
-    review_id = str(row["review_id"])
-    text = str(row["content"]) if row["content"] else ""
-    text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    results: dict[int, dict[str, Any]] = {}
+    texts: list[str | None] = []
+    row_indices: list[int] = []
+    row_texts: list[str] = []
 
-    enriched: dict[str, Any] = {
-        "review_id": review_id,
-        "text_hash": text_hash,
-    }
+    for idx, row in rows:
+        review_id = str(row["review_id"])
+        text = str(row["content"]) if row["content"] else ""
+        text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
 
-    for task in config.tasks:
-        model_name = (
-            config.local_sentiment_model if task == "sentiment" else config.model
-        )
-
-        # --- Cache lookup (A1/A2/A3) ---
+        # Cache lookup
         cache_status, cached_result = cache.lookup(
-            review_id, task, model_name, text
+            review_id, "sentiment", config.local_sentiment_model, text
         )
-
         if cache_status == "A1":
-            # Cached and valid, skip entirely
-            enriched[task] = cached_result
+            results[idx] = cached_result
             continue
         if cache_status == "A2":
-            # Cached valid, reuse
-            enriched[task] = cached_result
+            results[idx] = cached_result
             continue
 
-        # cache_status == "A3": needs enrichment
-        result: dict[str, Any] | None = None
+        # A3 - needs enrichment
+        row_indices.append(idx)
+        row_texts.append(text)
 
-        if task == "sentiment":
-            # Local model - no API call, raises RuntimeError if deps missing
-            result = sentiment_model.predict(text)
-            # Validate immediately
+    if not row_texts:
+        return results
+
+    # Batch sentiment prediction
+    sentiments = sentiment_model.predict_batch(row_texts, batch_size=32)
+
+    for idx, text, sentiment_result in zip(row_indices, row_texts, sentiments):
+        # Look up review_id from original rows
+        review_id = ""
+        for r_idx, r_row in rows:
+            if r_idx == idx:
+                review_id = str(r_row["review_id"])
+                break
+
+        is_valid, cleaned = validate_sentiment(
+            sentiment_result, set(config.sentiment_labels)
+        )
+        if not is_valid:
+            # Retry once
+            logger.warning("Sentiment validation failed for %s, retrying", review_id)
+            retry_result = sentiment_model.predict_batch([text], batch_size=1)[0]
             is_valid, cleaned = validate_sentiment(
-                result, set(config.sentiment_labels)
+                retry_result, set(config.sentiment_labels)
             )
             if not is_valid:
-                # Retry once
-                logger.warning(
-                    "Sentiment validation failed for %s, retrying", review_id
-                )
-                result = sentiment_model.predict(text)
-                is_valid, cleaned = validate_sentiment(
-                    result, set(config.sentiment_labels)
-                )
-            if not is_valid:
                 quarantine.add(
-                    review_id, task, model_name, result,
-                    "sentiment validation failed after retry",
-                    source_row=row.to_dict(),
+                    review_id, "sentiment", config.local_sentiment_model,
+                    retry_result, "sentiment validation failed after retry",
                 )
-                enriched[task] = None
+                results[idx] = {
+                    "sentiment": None,
+                    "confidence": None,
+                    "model": config.local_sentiment_model,
+                    "error": "validation_failed",
+                    "status": "quarantined",
+                }
                 continue
-            result = cleaned
-            model_name_used = config.local_sentiment_model
+            sentiment_result = retry_result
 
-        elif task == "language_and_topics":
-            # Single merged Gemini call returns language + topics
-            if gemini is None:
-                raise RuntimeError(
-                    "Gemini client unavailable — cannot enrich language_and_topics. "
-                    "Install google-generativeai and set GOOGLE_API_KEY."
-                )
+        results[idx] = cleaned
+        cache.store(
+            review_id, "sentiment", config.local_sentiment_model, text, cleaned,
+            status="valid",
+        )
 
-            # Call Gemini once per row (batched internally for pilot efficiency)
-            batch_results = gemini.enrich_batch(
+    return results
+
+
+def _enrich_language_topics_batch(
+    rows: list[tuple[int, pd.Series]],
+    cache: EnrichCache,
+    gemini: GeminiClient,
+    config: EnrichConfig,
+    quarantine: Quarantine,
+) -> dict[int, dict[str, Any]]:
+    """Enrich language_and_topics for a batch of rows via Gemini.
+
+    Returns dict mapping row index -> result dict.
+    """
+    results: dict[int, dict[str, Any]] = {}
+    texts: list[str] = []
+    row_meta: list[tuple[int, str, str]] = []  # (idx, review_id, text)
+
+    for idx, row in rows:
+        review_id = str(row["review_id"])
+        text = str(row["content"]) if row["content"] else ""
+        text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+        # Cache lookup
+        cache_status, cached_result = cache.lookup(
+            review_id, "language_and_topics", config.model, text
+        )
+        if cache_status == "A1":
+            results[idx] = cached_result
+            continue
+        if cache_status == "A2":
+            results[idx] = cached_result
+            continue
+
+        # A3 - needs enrichment
+        texts.append(text)
+        row_meta.append((idx, review_id, text))
+
+    if not texts:
+        return results
+
+    # Call Gemini once for the whole batch
+    batch_results = gemini.enrich_batch(
+        texts,
+        config.language_labels,
+        config.topic_labels,
+        config.allow_language_other,
+    )
+
+    for (idx, review_id, text), result in zip(row_meta, batch_results):
+        if result is None:
+            quarantine.add(
+                review_id, "language_and_topics", config.model,
+                None, "gemini returned no result",
+            )
+            results[idx] = {
+                "language": None,
+                "language_confidence": None,
+                "topics": None,
+                "topics_confidence": None,
+                "model": config.model,
+                "error": "no_response",
+                "status": "quarantined",
+            }
+            continue
+
+        # Validate language
+        lang_valid, lang_cleaned = validate_language(
+            result,
+            set(config.language_labels)
+            | ({"other"} if config.allow_language_other else set()),
+        )
+        # Validate topics
+        topics_valid, topics_cleaned = validate_topics(
+            result, set(config.topic_labels)
+        )
+
+        if not lang_valid or not topics_valid:
+            # Retry once
+            logger.warning(
+                "language_and_topics validation failed for %s, retrying", review_id
+            )
+            retry_results = gemini.enrich_batch(
                 [text],
                 config.language_labels,
                 config.topic_labels,
                 config.allow_language_other,
             )
-            result = batch_results[0] if batch_results else None
-
-            # Validate language
-            lang_valid, lang_cleaned = validate_language(
-                result, set(config.language_labels)
-                | ({"other"} if config.allow_language_other else set())
-            )
-            # Validate topics
-            topics_valid, topics_cleaned = validate_topics(
-                result, set(config.topic_labels)
-            )
-
-            if not lang_valid or not topics_valid:
-                # Retry once with a fresh Gemini call
-                logger.warning(
-                    "language_and_topics validation failed for %s, retrying", review_id
-                )
-                batch_results = gemini.enrich_batch(
-                    [text],
-                    config.language_labels,
-                    config.topic_labels,
-                    config.allow_language_other,
-                )
-                result = batch_results[0] if batch_results else None
+            retry_result = retry_results[0] if retry_results else None
+            if retry_result is not None:
                 lang_valid, lang_cleaned = validate_language(
-                    result,
+                    retry_result,
                     set(config.language_labels)
                     | ({"other"} if config.allow_language_other else set()),
                 )
                 topics_valid, topics_cleaned = validate_topics(
-                    result, set(config.topic_labels)
+                    retry_result, set(config.topic_labels)
                 )
+                result = retry_result
 
-            if not lang_valid or not topics_valid:
-                quarantine.add(
-                    review_id, task, model_name, result,
-                    "language_and_topics validation failed after retry",
-                    source_row=row.to_dict(),
-                )
-                enriched[task] = None
-                continue
-
-            # Merge validated language + topics into one result
-            result = {
-                "language": lang_cleaned["language"],
-                "language_confidence": lang_cleaned["confidence"],
-                "topics": topics_cleaned["topics"],
-                "topics_confidence": topics_cleaned["confidence"],
+        if not lang_valid or not topics_valid:
+            quarantine.add(
+                review_id, "language_and_topics", config.model,
+                result, "language_and_topics validation failed after retry",
+            )
+            results[idx] = {
+                "language": None,
+                "language_confidence": None,
+                "topics": None,
+                "topics_confidence": None,
                 "model": config.model,
+                "error": "validation_failed",
+                "status": "quarantined",
             }
-            model_name_used = config.model
-
-        else:
-            logger.warning("Unknown task: %s", task)
             continue
 
-        # Store valid result in cache (only "valid" status stored)
+        # Merge validated language + topics into one result
+        merged = {
+            "language": lang_cleaned["language"],
+            "language_confidence": lang_cleaned["confidence"],
+            "topics": topics_cleaned["topics"],
+            "topics_confidence": topics_cleaned["confidence"],
+            "model": config.model,
+            "status": "valid",
+        }
+        results[idx] = merged
         cache.store(
-            review_id, task, model_name_used, text, result, status="valid"
+            review_id, "language_and_topics", config.model, text, merged,
+            status="valid",
         )
-        enriched[task] = result
 
-    return enriched
+    return results
 
 
 def main() -> None:
@@ -301,34 +367,76 @@ def main() -> None:
 
     # 6. Initialize models (only when actually enriching)
     # Local sentiment raises RuntimeError if transformers/torch missing
+    t0 = time.time()
     sentiment_model = LocalSentiment(config.local_sentiment_model)
+    t_sentiment_init = time.time() - t0
 
     api_key = None  # Will use GOOGLE_API_KEY env var
+    t0 = time.time()
     gemini = GeminiClient(
         model=config.model,
         rpm=config.rpm,
         rpd=config.rpd,
         api_key=api_key,
     )
+    t_gemini_init = time.time() - t0
 
-    # 7. Enrich uncached rows
+    # 7. Enrich uncached rows - batch sentiment first, then Gemini
     logger.info("Starting enrichment of %d rows...", uncached_count)
+
+    # Prepare row list for batch processing
+    uncached_rows = [(idx, df.loc[idx]) for idx in uncached_indices]
+
+    # Stage 1: Batch sentiment
+    t0 = time.time()
+    sentiment_results = _enrich_sentiment_batch(
+        uncached_rows, cache, sentiment_model, config, quarantine
+    )
+    t_sentiment = time.time() - t0
+
+    # Stage 2: Batch Gemini (language_and_topics)
+    t0 = time.time()
+    lang_topic_results = _enrich_language_topics_batch(
+        uncached_rows, cache, gemini, config, quarantine
+    )
+    t_gemini = time.time() - t0
+
+    # 8. Merge results back into enriched rows
     enriched_rows: list[dict[str, Any]] = []
-
-    for i, idx in enumerate(uncached_indices):
+    for idx in uncached_indices:
         row = df.loc[idx]
-        result = _enrich_row(
-            row, cache, sentiment_model, gemini, config, quarantine
-        )
-        enriched_rows.append(result)
+        review_id = str(row["review_id"])
+        text = str(row["content"]) if row["content"] else ""
+        text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
 
-        if (i + 1) % 50 == 0:
-            logger.info("Processed %d/%d rows", i + 1, uncached_count)
+        merged: dict[str, Any] = {
+            "review_id": review_id,
+            "text_hash": text_hash,
+        }
 
-    # 7. Merge enriched results back into dataframe
+        # Sentiment result
+        s_res = sentiment_results.get(idx, {})
+        merged["sentiment"] = s_res.get("sentiment")
+        merged["sentiment_confidence"] = s_res.get("confidence")
+        merged["sentiment_model"] = s_res.get("model")
+        merged["sentiment_error"] = s_res.get("error")
+        merged["sentiment_status"] = s_res.get("status", "valid")
+
+        # Language + topics result
+        lt_res = lang_topic_results.get(idx, {})
+        merged["language"] = lt_res.get("language")
+        merged["language_confidence"] = lt_res.get("language_confidence")
+        merged["topics"] = lt_res.get("topics")
+        merged["topics_confidence"] = lt_res.get("topics_confidence")
+        merged["model"] = lt_res.get("model")
+        merged["error"] = lt_res.get("error")
+        merged["status"] = lt_res.get("status", "valid")
+
+        enriched_rows.append(merged)
+
+    # 9. Merge enriched results back into dataframe
     enriched_df = pd.DataFrame(enriched_rows)
     if not enriched_df.empty:
-        # Merge on review_id
         merge_cols = ["review_id"] + [
             c for c in enriched_df.columns if c != "review_id"
         ]
@@ -336,7 +444,7 @@ def main() -> None:
     else:
         df_out = df
 
-    # 8. Write output
+    # 10. Write output
     config.output_path.parent.mkdir(parents=True, exist_ok=True)
     df_out.to_parquet(config.output_path, index=False, engine="pyarrow")
     logger.info(
@@ -344,17 +452,19 @@ def main() -> None:
         config.output_path, len(df_out),
     )
 
-    # 9. Summary
+    # 11. Summary with per-stage timing
     print("\n" + "=" * 60)
     print("ENRICHMENT COMPLETE")
     print("=" * 60)
     print(f"Total rows: {len(df_out)}")
     print(f"Newly enriched: {uncached_count}")
-    print(f"Quarantined: {quarantine.count()}")
+    print(f"Quarantined: {quarantine.count_jsonl()}")
     print(f"Cache entries: {cache.count_cached()}")
     print(f"Output: {config.output_path}")
+    print()
+    print("Per-stage timing:")
+    print(f"  Sentiment model init: {t_sentiment_init:.2f}s")
+    print(f"  Gemini client init:   {t_gemini_init:.2f}s")
+    print(f"  Sentiment inference:  {t_sentiment:.2f}s")
+    print(f"  Gemini API calls:     {t_gemini:.2f}s")
     print("=" * 60)
-
-
-if __name__ == "__main__":
-    main()
