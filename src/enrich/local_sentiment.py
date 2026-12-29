@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import os
 from typing import Any
+
+# Force CPU-only execution to avoid PyTorch CUDA clock errors
+# in virtualized/container environments (ApproximateClockToUnixTimeConverter).
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+os.environ["TORCH_CUDA_LAUNCH_BLOCKING"] = "1"
 
 logger = logging.getLogger("enrich.local_sentiment")
 
