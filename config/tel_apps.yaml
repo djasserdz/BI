@@ -1,0 +1,44 @@
+country: dz
+
+apps:
+  - name: Djezzy
+    id: com.djezzy.internet
+    source: archive
+    country: dz
+  - name: My Ooredoo Algeria
+    id: com.algeria.selfcare.app.android
+    source: archive
+    country: dz
+  - name: MobilisCare
+    id: dz.mobilis.mcare
+    source: archive
+    country: dz
+  - name: MY IDOOM
+    id: com.at.dz
+    source: archive
+    country: dz
+
+sources:
+  archive:
+    path: data/raw/archive
+    versions:
+      - v1
+      - v2
+    reference_file: apps_reference.csv
+
+  reviews_inc:
+    path: data/raw/reviews_inc
+    description: Source 2 incremental pulls (Dec 1, 2026+)
+    start_date: 2026-12-01
+
+  daily_metrics:
+    path: data/raw/daily_metrics
+    description: Source 3 automated snapshots (country="dz")
+
+  peer_daily_metrics:
+    path: data/raw/peer_daily_metrics
+    description: optional friend-contributed snapshots (quarantined)
+    quarantined: true
+
+warehouse:
+  path: data/warehouse/dz_pulse.duckdb

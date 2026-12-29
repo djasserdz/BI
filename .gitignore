@@ -1,0 +1,29 @@
+# Virtual environment
+.venv/
+venv/
+env/
+ENV/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+
+# Generated data (do not commit)
+data/warehouse/*.duckdb
+data/raw/reviews_inc/*.jsonl
+data/raw/reviews_inc/.checkpoint.json
+data/raw/daily_metrics/*.jsonl
+data/raw/peer_daily_metrics/*
+
+# Logs
+logs/*.log
+
+# Local scheduler config (optional, keep out of repo unless you want to share)
+crontab.daily_metrics
+collect_daily_metrics.service
+collect_daily_metrics.timer

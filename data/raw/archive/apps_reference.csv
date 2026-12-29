@@ -1,0 +1,21 @@
+package_id,app_name,provider,developer_on_store,sector_code,sector_name
+com.djezzy.internet,Djezzy,Djezzy,Djezzy Developper,TEL,Telecommunications
+com.algeria.selfcare.app.android,My Ooredoo Algeria,Ooredoo Algérie,Ooredoo Algeria,TEL,Telecommunications
+dz.mobilis.mcare,MobilisCare,Mobilis,ATM Mobilis,TEL,Telecommunications
+com.at.dz,MY IDOOM,Algérie Télécom,Algérie Télécom,TEL,Telecommunications
+ru.bpc.mobilebank.bpc,BaridiMob,Algérie Poste,ALGERIE POSTE,PST,Post & Banking
+dz.poste.eccp,ECCP - Algérie Poste,Algérie Poste,ALGERIE POSTE,PST,Post & Banking
+com.beyn.sela.cpa,MOBILE CPA,CPA,Crédit Populaire d'Algérie,PST,Post & Banking
+com.ofss.mybadr,MyBADR,BADR,BADR BANQUE,PST,Post & Banking
+com.yatechnologies.yassir_rider,Yassir - Services à la demande,Yassir,YASSIR,MOB,Mobility & Transport
+com.temtemone,temtem,temtem,Factory Digitale,MOB,Mobility & Transport
+com.sogral.mobile,MAHATATI,SOGRAL,SOGRAL,MOB,Mobility & Transport
+com.amadeus.merci.ah,Air Algérie,Air Algérie,Air Algerie,MOB,Mobility & Transport
+com.ouedkniss.ouedkniss,Ouedkniss,Ouedkniss,Ouedkniss.com,COM,Commerce & Daily Services
+com.swiga.swiga,Swiga - سويقة,Swiga,Swiga App,COM,Commerce & Daily Services
+app.chargily.dz,شارجيلي - Chargily,Chargily,Chargily Inc.,COM,Commerce & Daily Services
+com.naftal.apps.naftalkhadamat,Naftal khadamat,Naftal,Naftal,COM,Commerce & Daily Services
+app.progres.webetu,PROGRES WebEtu,MESRS,Mesrs,PUB,Public Services
+dz.cnr.cnr,RetraiteDZ,CNR,Caisse Nationale des Retraites (Algérie),PUB,Public Services
+dz.cnas.mobile_elhanaa,EL HANAA,CNAS,CNAS ALGERIA,PUB,Public Services
+com.ade.adese,MiyahiMob مياهي موب,ADE,Algérienne Des Eaux,PUB,Public Services
