@@ -1,4 +1,7 @@
-"""Gemini API client with batched calls, exponential backoff on 429, and RPM/RPD pacing."""
+"""Gemini API client with batched calls, exponential backoff on 429, and RPM/RPD pacing.
+
+Migrated from deprecated google.generativeai to google.genai.
+"""
 
 from __future__ import annotations
 
@@ -16,13 +19,17 @@ _genai = None
 def _get_genai():
     global _genai
     if _genai is None:
-        import google.generativeai as genai  # type: ignore
+        from google import genai  # type: ignore
         _genai = genai
     return _genai
 
 
 class GeminiClient:
-    """Client for Gemini API with rate-limit pacing and exponential backoff."""
+    """Client for Gemini API with rate-limit pacing and exponential backoff.
+
+    Uses google.genai SDK (not deprecated google.generativeai).
+    Enforces RPM pacing between calls.
+    """
 
     def __init__(
         self,
@@ -41,17 +48,17 @@ class GeminiClient:
 
         genai_mod = _get_genai()
         if api_key:
-            genai_mod.configure(api_key=api_key)
+            self._client = genai_mod.Client(api_key=api_key)
         else:
-            genai_mod.configure()
-
-        self._model = genai_mod.GenerativeModel(model)
+            self._client = genai_mod.Client()
 
     def _pace(self) -> None:
         """Enforce RPM pacing between calls."""
         elapsed = time.time() - self._last_call
         if elapsed < self.min_interval:
-            time.sleep(self.min_interval - elapsed)
+            sleep_for = self.min_interval - elapsed
+            logger.debug("RPM pacing: sleeping %.2fs", sleep_for)
+            time.sleep(sleep_for)
 
     def _check_daily_limit(self) -> None:
         """Reset daily counter and check RPD limit."""
@@ -68,22 +75,48 @@ class GeminiClient:
     def _call_with_backoff(
         self, prompt: str, max_retries: int = 5
     ) -> str | None:
-        """Call Gemini with exponential backoff on 429 errors."""
+        """Call Gemini with exponential backoff on 429 errors.
+
+        Logs the exact exception, HTTP status, and raw response text
+        so failures are visible instead of silently returning None.
+        """
         delay = 1.0
         for attempt in range(max_retries):
             self._pace()
             self._check_daily_limit()
             try:
-                response = self._model.generate_content(prompt)
+                response = self._client.models.generate_content(
+                    model=self.model_name,
+                    contents=prompt,
+                )
                 self._daily_count += 1
                 self._last_call = time.time()
                 if response and response.text:
                     return response.text
-                logger.warning("Empty response from Gemini")
+                logger.warning("Empty response from Gemini (no text content)")
                 return None
             except Exception as exc:  # noqa: BLE001
                 msg = str(exc)
-                is_429 = "429" in msg or "quota" in msg.lower() or "rate" in msg.lower()
+                is_429 = (
+                    "429" in msg
+                    or "quota" in msg.lower()
+                    or "rate" in msg.lower()
+                )
+                # Log the full error detail including raw response
+                logger.error(
+                    "Gemini call failed (attempt %d/%d): %s",
+                    attempt + 1,
+                    max_retries,
+                    exc,
+                )
+                # Try to extract HTTP status and raw body from the exception
+                raw_resp = getattr(exc, "response", None)
+                if raw_resp is not None:
+                    logger.error(
+                        "HTTP status: %s, raw response: %s",
+                        getattr(raw_resp, "status_code", "unknown"),
+                        getattr(raw_resp, "text", "no text")[:2000],
+                    )
                 if is_429 and attempt < max_retries - 1:
                     wait = delay * (2**attempt)
                     logger.warning(
@@ -94,7 +127,6 @@ class GeminiClient:
                     )
                     time.sleep(wait)
                     continue
-                logger.error("Gemini call failed: %s", exc)
                 return None
         return None
 
@@ -197,10 +229,10 @@ class GeminiClient:
         Returns:
             list of dicts with keys: language, topics, confidence (or None per text)
         """
-        lang_list = ", ".join(f'"{l}"' for l in language_labels)
+        lang_list = ", ".join('"' + l + '"' for l in language_labels)
         if allow_language_other:
             lang_list += ', "other"'
-        topic_list = ", ".join(f'"{l}"' for l in topic_labels)
+        topic_list = ", ".join('"' + l + '"' for l in topic_labels)
 
         prompt = (
             f"For each text below, detect its language and classify into TEL topics. "

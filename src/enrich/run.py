@@ -314,6 +314,13 @@ def main() -> None:
         default=None,
         help="Stratified pilot: N rows per TEL app (e.g., 50 per app = 200 rows)",
     )
+    parser.add_argument(
+        "--tasks",
+        type=str,
+        default=None,
+        help="Comma-separated list of tasks to enrich (default: all from config). "
+             "Example: --tasks language_and_topics",
+    )
     args = parser.parse_args()
 
     # 1. Load config
@@ -341,16 +348,25 @@ def main() -> None:
         df = df.head(args.limit).copy()
         logger.info("Row limit applied: %d rows", len(df))
 
-    # 4. Determine uncached rows (A3) — uses cache only, no model needed
+    # 4. Determine which tasks to enrich
+    active_tasks: list[str] = (
+        [t.strip() for t in args.tasks.split(",")]
+        if args.tasks
+        else list(config.tasks)
+    )
+    logger.info("Active tasks: %s", active_tasks)
+
+    # 5. Determine uncached rows (A3) — uses cache only, no model needed
     cache = EnrichCache(config.cache_path)
     quarantine = Quarantine(config.quarantine_path)
 
     uncached_indices = []
+    uncached_by_task: dict[str, list[int]] = {t: [] for t in active_tasks}
     for idx, row in df.iterrows():
         review_id = str(row["review_id"])
         text = str(row["content"]) if row["content"] else ""
         needs_enrich = False
-        for task in config.tasks:
+        for task in active_tasks:
             model_name = (
                 config.local_sentiment_model if task == "sentiment"
                 else config.model
@@ -358,17 +374,19 @@ def main() -> None:
             status, _ = cache.lookup(review_id, task, model_name, text)
             if status == "A3":
                 needs_enrich = True
-                break
+                uncached_by_task[task].append(idx)
         if needs_enrich:
             uncached_indices.append(idx)
 
     uncached_count = len(uncached_indices)
     logger.info("Cached (A1/A2): %d rows, Uncached (A3): %d rows",
                 len(df) - uncached_count, uncached_count)
+    for task in active_tasks:
+        logger.info("  %s: %d uncached", task, len(uncached_by_task[task]))
 
     # 5. Print estimate before starting
     est = estimate(
-        uncached_count, config.tasks, config.rpm, config.rpd,
+        uncached_count, active_tasks, config.rpm, config.rpd,
         batch_size=args.batch_size,
     )
     print_estimate(est)
@@ -386,9 +404,12 @@ def main() -> None:
         return
 
     # 6. Initialize models (only when actually enriching)
-    t0 = time.time()
-    sentiment_model = LocalSentiment(config.local_sentiment_model)
-    t_sentiment_init = time.time() - t0
+    sentiment_model: LocalSentiment | None = None
+    t_sentiment_init = 0.0
+    if "sentiment" in active_tasks:
+        t0 = time.time()
+        sentiment_model = LocalSentiment(config.local_sentiment_model)
+        t_sentiment_init = time.time() - t0
 
     api_key = None  # Will use GOOGLE_API_KEY env var
     t0 = time.time()
@@ -400,25 +421,33 @@ def main() -> None:
     )
     t_gemini_init = time.time() - t0
 
-    # 7. Enrich uncached rows - batch sentiment first, then Gemini
+    # 7. Enrich uncached rows
     logger.info("Starting enrichment of %d rows...", uncached_count)
 
     # Prepare row list for batch processing
     uncached_rows = [(idx, df.loc[idx]) for idx in uncached_indices]
 
     # Stage 1: Batch sentiment (local, always succeeds)
-    t0 = time.time()
-    sentiment_results = _enrich_sentiment_batch(
-        uncached_rows, cache, sentiment_model, config, quarantine
-    )
-    t_sentiment = time.time() - t0
+    sentiment_results: dict[int, dict[str, Any]] = {}
+    if "sentiment" in active_tasks and sentiment_model is not None:
+        t0 = time.time()
+        sentiment_results = _enrich_sentiment_batch(
+            uncached_rows, cache, sentiment_model, config, quarantine
+        )
+        t_sentiment = time.time() - t0
+    else:
+        t_sentiment = 0.0
 
     # Stage 2: Batch Gemini (language_and_topics)
-    t0 = time.time()
-    lang_topic_results = _enrich_language_topics_batch(
-        uncached_rows, cache, gemini, config, quarantine
-    )
-    t_gemini = time.time() - t0
+    lang_topic_results: dict[int, dict[str, Any]] = {}
+    if "language_and_topics" in active_tasks:
+        t0 = time.time()
+        lang_topic_results = _enrich_language_topics_batch(
+            uncached_rows, cache, gemini, config, quarantine
+        )
+        t_gemini = time.time() - t0
+    else:
+        t_gemini = 0.0
 
     # 8. Merge results back into enriched rows — process ALL rows, not just uncached ones
     # Cached rows (A1/A2 for both tasks) are looked up from the cache so they

@@ -2,6 +2,9 @@
 
 Fixed schema with explicit headers. Every quarantined record gets:
 review_id, task, model_name, reason, raw_result, quarantined_at_utc
+
+Quarantined records are deduplicated by (review_id, task) so a failed row
+is written once, not twice.
 """
 
 from __future__ import annotations
@@ -27,7 +30,11 @@ QUARANTINE_COLUMNS = [
 
 
 class Quarantine:
-    """Append invalid enrichment records to quarantine files with fixed schema."""
+    """Append invalid enrichment records to quarantine files with fixed schema.
+
+    Duplicate (review_id, task) pairs are skipped to avoid writing the same
+    failed row twice.
+    """
 
     def __init__(self, quarantine_dir: Path | str) -> None:
         self.dir = Path(quarantine_dir)
@@ -35,6 +42,30 @@ class Quarantine:
         self.jsonl_path = self.dir / "quarantined.jsonl"
         self.csv_path = self.dir / "quarantined.csv"
         self._csv_header_written = self.csv_path.exists() and self.csv_path.stat().st_size > 0
+        # Track quarantined (review_id, task) pairs to avoid duplicates
+        self._quarantined: set[tuple[str, str]] = set()
+        self._load_existing()
+
+    def _load_existing(self) -> None:
+        """Load existing quarantined (review_id, task) pairs from JSONL file."""
+        if not self.jsonl_path.exists():
+            return
+        with self.jsonl_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                    rid = rec.get("review_id")
+                    task = rec.get("task")
+                    if rid and task:
+                        self._quarantined.add((rid, task))
+                except json.JSONDecodeError:
+                    continue
+
+    def _is_quarantined(self, review_id: str, task: str) -> bool:
+        return (review_id, task) in self._quarantined
 
     def add(
         self,
@@ -45,7 +76,20 @@ class Quarantine:
         reason: str,
         source_row: dict[str, Any] | None = None,
     ) -> None:
-        """Append a quarantined record with fixed schema."""
+        """Append a quarantined record with fixed schema.
+
+        Skips if (review_id, task) was already quarantined.
+        """
+        if self._is_quarantined(review_id, task):
+            logger.debug(
+                "Skipping duplicate quarantine for review %s task %s",
+                review_id,
+                task,
+            )
+            return
+
+        self._quarantined.add((review_id, task))
+
         record = {
             "review_id": review_id,
             "task": task,
