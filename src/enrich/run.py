@@ -15,7 +15,7 @@ import pandas as pd
 from enrich.cache import EnrichCache
 from enrich.config import EnrichConfig
 from enrich.estimator import estimate, print_estimate
-from enrich.gemini_client import GeminiClient
+from enrich.gemini_client import GeminiClient, QuotaExhaustedError
 from enrich.local_sentiment import LocalSentiment
 from enrich.quarantine import Quarantine
 from enrich.validate import (
@@ -146,11 +146,14 @@ def _enrich_language_topics_batch(
 
     Returns dict mapping row index -> result dict.
     Each row's result is independent - if one fails, others still succeed.
+
+    Processes texts in smaller batches (config.batch_size) and flushes
+    the cache after each successful batch so that quota exhaustion
+    doesn't lose already-collected results.
     """
     results: dict[int, dict[str, Any]] = {}
     texts: list[str] = []
     row_meta: list[tuple[int, str, str]] = []  # (idx, review_id, text)
-    cache_records: list[tuple[str, str, str, str | None, dict[str, Any], str, str]] = []
 
     for idx, row in rows:
         review_id = str(row["review_id"])
@@ -176,101 +179,112 @@ def _enrich_language_topics_batch(
     if not texts:
         return results
 
-    # Call Gemini once for the whole batch
-    batch_results = gemini.enrich_batch(
-        texts,
-        config.language_labels,
-        config.topic_labels,
-        config.allow_language_other,
-    )
+    batch_size = config.batch_size  # e.g., 25 reviews per API call
+    for i in range(0, len(texts), batch_size):
+        batch_texts = texts[i:i + batch_size]
+        batch_meta = row_meta[i:i + batch_size]
+        batch_cache_records: list[tuple[str, str, str, str | None, dict[str, Any], str, str]] = []
 
-    for (idx, review_id, text), result in zip(row_meta, batch_results):
-        if result is None:
-            quarantine.add(
-                review_id, "language_and_topics", config.model,
-                None, "gemini returned no result",
-            )
-            results[idx] = {
-                "language": None,
-                "language_confidence": None,
-                "topics": None,
-                "topics_confidence": None,
-                "model": config.model,
-                "error": "no_response",
-                "status": "quarantined",
-                "prompt_version": PROMPT_VERSION,
-            }
-            continue
-
-        # Validate language
-        lang_valid, lang_cleaned = validate_language(
-            result,
-            set(config.language_labels)
-            | ({"other"} if config.allow_language_other else set()),
-        )
-        # Validate topics
-        topics_valid, topics_cleaned = validate_topics(
-            result, set(config.topic_labels)
-        )
-
-        if not lang_valid or not topics_valid:
-            # Retry once
-            logger.warning(
-                "language_and_topics validation failed for %s, retrying", review_id
-            )
-            retry_results = gemini.enrich_batch(
-                [text],
+        try:
+            batch_results = gemini.enrich_batch(
+                batch_texts,
                 config.language_labels,
                 config.topic_labels,
                 config.allow_language_other,
             )
-            retry_result = retry_results[0] if retry_results else None
-            if retry_result is not None:
-                lang_valid, lang_cleaned = validate_language(
-                    retry_result,
-                    set(config.language_labels)
-                    | ({"other"} if config.allow_language_other else set()),
-                )
-                topics_valid, topics_cleaned = validate_topics(
-                    retry_result, set(config.topic_labels)
-                )
-                result = retry_result
+        except QuotaExhaustedError:
+            logger.error("Quota exhausted. Stopping language/topics enrichment.")
+            # Flush cache for all successfully collected batches so far
+            cache.store_batch(cache_records)
+            raise
 
-        if not lang_valid or not topics_valid:
-            quarantine.add(
-                review_id, "language_and_topics", config.model,
-                result, "language_and_topics validation failed after retry",
+        for (idx, review_id, text), result in zip(batch_meta, batch_results):
+            if result is None:
+                quarantine.add(
+                    review_id, "language_and_topics", config.model,
+                    None, "gemini returned no result",
+                )
+                results[idx] = {
+                    "language": None,
+                    "language_confidence": None,
+                    "topics": None,
+                    "topics_confidence": None,
+                    "model": config.model,
+                    "error": "no_response",
+                    "status": "quarantined",
+                    "prompt_version": PROMPT_VERSION,
+                }
+                continue
+
+            # Validate language
+            lang_valid, lang_cleaned = validate_language(
+                result,
+                set(config.language_labels)
+                | ({"other"} if config.allow_language_other else set()),
             )
-            results[idx] = {
-                "language": None,
-                "language_confidence": None,
-                "topics": None,
-                "topics_confidence": None,
+            # Validate topics
+            topics_valid, topics_cleaned = validate_topics(
+                result, set(config.topic_labels)
+            )
+
+            if not lang_valid or not topics_valid:
+                # Retry once
+                logger.warning(
+                    "language_and_topics validation failed for %s, retrying", review_id
+                )
+                retry_results = gemini.enrich_batch(
+                    [text],
+                    config.language_labels,
+                    config.topic_labels,
+                    config.allow_language_other,
+                )
+                retry_result = retry_results[0] if retry_results else None
+                if retry_result is not None:
+                    lang_valid, lang_cleaned = validate_language(
+                        retry_result,
+                        set(config.language_labels)
+                        | ({"other"} if config.allow_language_other else set()),
+                    )
+                    topics_valid, topics_cleaned = validate_topics(
+                        retry_result, set(config.topic_labels)
+                    )
+                    result = retry_result
+
+            if not lang_valid or not topics_valid:
+                quarantine.add(
+                    review_id, "language_and_topics", config.model,
+                    result, "language_and_topics validation failed after retry",
+                )
+                results[idx] = {
+                    "language": None,
+                    "language_confidence": None,
+                    "topics": None,
+                    "topics_confidence": None,
+                    "model": config.model,
+                    "error": "validation_failed",
+                    "status": "quarantined",
+                    "prompt_version": PROMPT_VERSION,
+                }
+                continue
+
+            # Merge validated language + topics into one result
+            merged = {
+                "language": lang_cleaned["language"],
+                "language_confidence": lang_cleaned["confidence"],
+                "topics": topics_cleaned["topics"],
+                "topics_confidence": topics_cleaned["confidence"],
                 "model": config.model,
-                "error": "validation_failed",
-                "status": "quarantined",
+                "status": "valid",
                 "prompt_version": PROMPT_VERSION,
             }
-            continue
+            results[idx] = merged
+            batch_cache_records.append((
+                review_id, "language_and_topics", config.model, text, merged,
+                "valid", PROMPT_VERSION,
+            ))
 
-        # Merge validated language + topics into one result
-        merged = {
-            "language": lang_cleaned["language"],
-            "language_confidence": lang_cleaned["confidence"],
-            "topics": topics_cleaned["topics"],
-            "topics_confidence": topics_cleaned["confidence"],
-            "model": config.model,
-            "status": "valid",
-            "prompt_version": PROMPT_VERSION,
-        }
-        results[idx] = merged
-        cache_records.append((
-            review_id, "language_and_topics", config.model, text, merged,
-            "valid", PROMPT_VERSION,
-        ))
-
-    # Batch write all valid cache records in one transaction
-    cache.store_batch(cache_records)
+        # Flush cache after each successful batch
+        cache.store_batch(batch_cache_records)
 
     return results
 
@@ -441,9 +455,16 @@ def main() -> None:
     lang_topic_results: dict[int, dict[str, Any]] = {}
     if "language_and_topics" in active_tasks:
         t0 = time.time()
-        lang_topic_results = _enrich_language_topics_batch(
-            uncached_rows, cache, gemini, config, quarantine
-        )
+        try:
+            lang_topic_results = _enrich_language_topics_batch(
+                uncached_rows, cache, gemini, config, quarantine
+            )
+        except QuotaExhaustedError:
+            logger.error(
+                "Quota exhausted. Stopping language/topics enrichment. "
+                "Cached results have been flushed."
+            )
+            lang_topic_results = {}
         t_gemini = time.time() - t0
     else:
         t_gemini = 0.0

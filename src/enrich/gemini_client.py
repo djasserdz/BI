@@ -7,13 +7,17 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import time
 from typing import Any
 
 logger = logging.getLogger("enrich.gemini")
 
 _genai = None
+
+
+class QuotaExhaustedError(Exception):
+    """Raised when consecutive 429 errors indicate the API quota is exhausted."""
+    pass
 
 
 def _get_genai():
@@ -45,6 +49,8 @@ class GeminiClient:
         self._last_call = 0.0
         self._daily_count = 0
         self._daily_reset = time.time() + 86400
+        self._consecutive_429s = 0
+        self._max_consecutive_429s = 3
 
         genai_mod = _get_genai()
         if api_key:
@@ -53,7 +59,7 @@ class GeminiClient:
             self._client = genai_mod.Client()
 
     def _pace(self) -> None:
-        """Enforce RPM pacing between calls."""
+        """Enforce RPM pacing between calls based on call START time."""
         elapsed = time.time() - self._last_call
         if elapsed < self.min_interval:
             sleep_for = self.min_interval - elapsed
@@ -73,29 +79,35 @@ class GeminiClient:
             )
 
     def _call_with_backoff(
-        self, prompt: str, max_retries: int = 5
+        self, prompt: str, max_retries: int = 3
     ) -> str | None:
         """Call Gemini with exponential backoff on 429 errors.
 
         Logs the exact exception, HTTP status, and raw response text
         so failures are visible instead of silently returning None.
+
+        Raises QuotaExhaustedError if consecutive 429s exceed
+        _max_consecutive_429s.
         """
-        delay = 1.0
+        delay = 10.0
         for attempt in range(max_retries):
             self._pace()
             self._check_daily_limit()
+            call_start = time.time()
             try:
                 response = self._client.models.generate_content(
                     model=self.model_name,
                     contents=prompt,
                 )
                 self._daily_count += 1
-                self._last_call = time.time()
+                self._last_call = call_start
+                self._consecutive_429s = 0  # Reset on success
                 if response and response.text:
                     return response.text
                 logger.warning("Empty response from Gemini (no text content)")
                 return None
             except Exception as exc:  # noqa: BLE001
+                self._last_call = call_start  # Update last call time even on failure
                 msg = str(exc)
                 is_429 = (
                     "429" in msg
@@ -117,16 +129,26 @@ class GeminiClient:
                         getattr(raw_resp, "status_code", "unknown"),
                         getattr(raw_resp, "text", "no text")[:2000],
                     )
-                if is_429 and attempt < max_retries - 1:
-                    wait = delay * (2**attempt)
-                    logger.warning(
-                        "Gemini 429/rate-limited, retrying in %.1fs (attempt %d/%d)",
-                        wait,
-                        attempt + 1,
-                        max_retries,
-                    )
-                    time.sleep(wait)
-                    continue
+                if is_429:
+                    self._consecutive_429s += 1
+                    if self._consecutive_429s >= self._max_consecutive_429s:
+                        logger.error(
+                            "Consecutive 429s reached %d. Quota exhausted. Stopping.",
+                            self._consecutive_429s,
+                        )
+                        raise QuotaExhaustedError(
+                            "Gemini API quota exhausted after consecutive 429s"
+                        )
+                    if attempt < max_retries - 1:
+                        wait = delay * (2**attempt)
+                        logger.warning(
+                            "Gemini 429/rate-limited, retrying in %.1fs (attempt %d/%d)",
+                            wait,
+                            attempt + 1,
+                            max_retries,
+                        )
+                        time.sleep(wait)
+                        continue
                 return None
         return None
 
@@ -228,6 +250,9 @@ class GeminiClient:
 
         Returns:
             list of dicts with keys: language, topics, confidence (or None per text)
+
+        Raises:
+            QuotaExhaustedError: if consecutive 429 errors indicate quota exhaustion.
         """
         lang_list = ", ".join('"' + l + '"' for l in language_labels)
         if allow_language_other:
