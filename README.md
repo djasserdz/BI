@@ -43,14 +43,39 @@ pip install -r requirements.txt
 
 ## Git workflow & branching
 
-This repo uses one branch per feature. Create a new branch from `master` for each new feature, merge via PR, then delete the branch:
+This repo uses one branch per feature. Create a new branch from `main` for each new feature, push the branch, open a PR, merge into `main`, then delete the branch:
 
 ```
-master                      # stable, frozen structure + verified Source 1 archive
+main                        # stable, protected default branch
 ├── feature/freeze-4-tel-targets      # config/tel_apps.yaml locked to 4 TEL apps
 ├── feature/source-2-reviews-inc      # scripts/collect_reviews_inc.py + checkpoint
 ├── feature/source-3-daily-metrics    # scripts/collect_daily_metrics.py + scheduler
 └── feature/peer-data-quarantine      # .gitignore + peer data handling policy
+```
+
+### Adding a new feature
+
+```bash
+# 1. Start from main
+git checkout main
+git pull origin main
+
+# 2. Create a feature branch
+git checkout -b feature/<feature-name>
+
+# 3. Implement, test, commit
+git add -A
+git commit -m "feat: <description>"
+
+# 4. Push the branch to GitHub
+git push -u origin feature/<feature-name>
+
+# 5. Open a PR on GitHub, review, merge into main
+
+# 6. Delete the feature branch (local + remote)
+git checkout main
+git branch -d feature/<feature-name>
+git push origin --delete feature/<feature-name>
 ```
 
 ### `.gitignore`
