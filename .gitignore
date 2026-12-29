@@ -19,6 +19,8 @@ data/raw/reviews_inc/*.jsonl
 data/raw/reviews_inc/.checkpoint.json
 data/raw/daily_metrics/*.jsonl
 data/raw/peer_daily_metrics/*
+data/staging/*.parquet
+data/staging/*.csv
 
 # Logs
 logs/*.log
