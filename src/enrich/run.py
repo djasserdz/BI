@@ -400,8 +400,7 @@ def main() -> None:
         return
 
     if uncached_count == 0:
-        logger.info("No uncached rows. Nothing to enrich.")
-        return
+        logger.info("No uncached rows. Merging cached results into output.")
 
     # 6. Initialize models (only when actually enriching)
     sentiment_model: LocalSentiment | None = None
@@ -527,7 +526,7 @@ def main() -> None:
     print("=" * 60)
     print(f"Total rows: {len(df_out)}")
     print(f"Newly enriched: {uncached_count}")
-    print(f"Quarantined: {quarantine.count_jsonl()}")
+    print(f"Quarantined: {quarantine.count_current_run()}")
     print(f"Cache entries: {cache.count_cached()}")
     print(f"Output: {config.output_path}")
     print()

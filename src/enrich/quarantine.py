@@ -41,10 +41,25 @@ class Quarantine:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.jsonl_path = self.dir / "quarantined.jsonl"
         self.csv_path = self.dir / "quarantined.csv"
-        self._csv_header_written = self.csv_path.exists() and self.csv_path.stat().st_size > 0
+        self._csv_header_written = False
         # Track quarantined (review_id, task) pairs to avoid duplicates
         self._quarantined: set[tuple[str, str]] = set()
+        # Count of records quarantined in THIS run only
+        self._current_run_count = 0
+        # Archive any existing quarantine files before starting fresh
+        self._archive_existing()
+        # Load existing quarantined (review_id, task) pairs for dedup
         self._load_existing()
+
+    def _archive_existing(self) -> None:
+        """Move existing quarantine files to a timestamped archive so each
+        run starts with a clean slate. Old failures never mix with new ones."""
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        for path in (self.jsonl_path, self.csv_path):
+            if path.exists() and path.stat().st_size > 0:
+                archive_path = self.dir / f"quarantined_run_{timestamp}.{path.suffix.lstrip('.')}"
+                path.rename(archive_path)
+                logger.info("Archived %s to %s", path, archive_path)
 
     def _load_existing(self) -> None:
         """Load existing quarantined (review_id, task) pairs from JSONL file."""
@@ -89,6 +104,7 @@ class Quarantine:
             return
 
         self._quarantined.add((review_id, task))
+        self._current_run_count += 1
 
         record = {
             "review_id": review_id,
@@ -130,7 +146,7 @@ class Quarantine:
             writer.writerow(row)
 
     def count_jsonl(self) -> int:
-        """Return number of quarantined records in JSONL file."""
+        """Return total number of quarantined records in JSONL file (all runs)."""
         if not self.jsonl_path.exists():
             return 0
         with self.jsonl_path.open("r", encoding="utf-8") as f:
@@ -145,6 +161,10 @@ class Quarantine:
             lines = sum(1 for line in f if line.strip())
             return max(0, lines - 1)
 
+    def count_current_run(self) -> int:
+        """Return number of records quarantined in THIS run only."""
+        return self._current_run_count
+
     def count(self) -> int:
-        """Return number of quarantined records (uses JSONL as source of truth)."""
-        return self.count_jsonl()
+        """Return number of quarantined records in current run."""
+        return self._current_run_count
