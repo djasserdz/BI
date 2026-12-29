@@ -27,6 +27,9 @@ data/quarantined/*
 # Logs
 logs/*.log
 
+# Environment variables (never commit)
+.env
+
 # Local scheduler config (optional, keep out of repo unless you want to share)
 crontab.daily_metrics
 collect_daily_metrics.service
