@@ -420,10 +420,11 @@ def main() -> None:
     )
     t_gemini = time.time() - t0
 
-    # 8. Merge results back into enriched rows
-    # Each row gets sentiment (always available) and language/topics (may be None if quarantined)
+    # 8. Merge results back into enriched rows — process ALL rows, not just uncached ones
+    # Cached rows (A1/A2 for both tasks) are looked up from the cache so they
+    # are not left as NaN in the output parquet.
     enriched_rows: list[dict[str, Any]] = []
-    for idx in uncached_indices:
+    for idx in df.index:
         row = df.loc[idx]
         review_id = str(row["review_id"])
         text = str(row["content"]) if row["content"] else ""
@@ -434,8 +435,17 @@ def main() -> None:
             "text_hash": text_hash,
         }
 
-        # Sentiment result - always present (local model)
-        s_res = sentiment_results.get(idx, {})
+        # Sentiment result: from batch results if uncached, from cache if A1/A2
+        if idx in sentiment_results:
+            s_res = sentiment_results[idx]
+        else:
+            # Fully cached row — look up sentiment from cache
+            _s_status, s_cached = cache.lookup(
+                review_id, "sentiment", config.local_sentiment_model, text,
+                prompt_version=PROMPT_VERSION,
+            )
+            s_res = s_cached if s_cached else {}
+
         merged["sentiment"] = s_res.get("sentiment")
         merged["sentiment_confidence"] = s_res.get("confidence")
         merged["sentiment_model"] = s_res.get("model")
@@ -443,8 +453,17 @@ def main() -> None:
         merged["sentiment_status"] = s_res.get("status", "valid")
         merged["prompt_version"] = PROMPT_VERSION
 
-        # Language + topics result - may be None if quarantined
-        lt_res = lang_topic_results.get(idx, {})
+        # Language + topics result: from batch results if uncached, from cache if A1/A2
+        if idx in lang_topic_results:
+            lt_res = lang_topic_results[idx]
+        else:
+            # Fully cached row — look up language_and_topics from cache
+            _lt_status, lt_cached = cache.lookup(
+                review_id, "language_and_topics", config.model, text,
+                prompt_version=PROMPT_VERSION,
+            )
+            lt_res = lt_cached if lt_cached else {}
+
         merged["language"] = lt_res.get("language")
         merged["language_confidence"] = lt_res.get("language_confidence")
         merged["topics"] = lt_res.get("topics")
