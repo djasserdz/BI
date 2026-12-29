@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from typing import Any
 
@@ -97,6 +98,87 @@ class GeminiClient:
                 return None
         return None
 
+    @staticmethod
+    def _parse_response_lines(
+        response_text: str, expected_count: int
+    ) -> list[dict[str, Any] | None]:
+        """Parse Gemini response text into a list of per-text result dicts.
+
+        Handles:
+        - One JSON object per line
+        - Markdown code fences (```json ... ```)
+        - A single JSON array containing multiple objects
+        - A single JSON object (applied to all texts)
+        - Mixed text with embedded JSON objects
+        """
+        results: list[dict[str, Any] | None] = []
+        raw = response_text.strip()
+
+        # Strip outer markdown code fences if the whole response is wrapped
+        if raw.startswith("```"):
+            raw = raw.strip("`").strip()
+            if raw.startswith("json"):
+                raw = raw[4:].strip()
+
+        # Try parsing as a single JSON array first
+        if raw.startswith("["):
+            try:
+                arr = json.loads(raw)
+                if isinstance(arr, list):
+                    for item in arr:
+                        if isinstance(item, dict):
+                            results.append(item)
+                        else:
+                            results.append(None)
+                    # Pad/truncate to expected count
+                    while len(results) < expected_count:
+                        results.append(None)
+                    return results[:expected_count]
+            except json.JSONDecodeError:
+                pass  # Fall through to line-by-line parsing
+
+        # Try parsing as a single JSON object (apply to all texts)
+        if raw.startswith("{") and raw.endswith("}"):
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, dict):
+                    results = [obj] * expected_count
+                    return results
+            except json.JSONDecodeError:
+                pass
+
+        # Line-by-line parsing
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                results.append(None)
+                continue
+            # Strip inline markdown code fences
+            if line.startswith("```"):
+                line = line.strip("`").strip()
+                if line.startswith("json"):
+                    line = line[4:].strip()
+            # Extract JSON object from line if embedded in text
+            start = line.find("{")
+            end = line.rfind("}")
+            if start != -1 and end != -1 and end > start:
+                try:
+                    obj = json.loads(line[start : end + 1])
+                    results.append(obj)
+                except json.JSONDecodeError:
+                    results.append(None)
+            else:
+                try:
+                    obj = json.loads(line)
+                    results.append(obj)
+                except json.JSONDecodeError:
+                    results.append(None)
+
+        # Pad to match input length
+        while len(results) < expected_count:
+            results.append(None)
+        return results[:expected_count]
+
     def enrich_batch(
         self,
         texts: list[str],
@@ -127,6 +209,7 @@ class GeminiClient:
             f"For each text, output exactly one JSON object per line with keys: "
             f"'language' (one allowed language string), 'topics' (list of allowed topic strings), "
             f"'confidence' (0-1 float). "
+            f"Number each line starting from 1. "
             f"Texts:\n"
             + "\n".join(f"{i+1}. {t[:500]}" for i, t in enumerate(texts))
         )
@@ -135,35 +218,4 @@ class GeminiClient:
         if response_text is None:
             return [None] * len(texts)
 
-        # Parse line-by-line JSON responses
-        results: list[dict[str, Any] | None] = []
-        for line in response_text.strip().splitlines():
-            line = line.strip()
-            if not line:
-                results.append(None)
-                continue
-            # Strip markdown code fences if present
-            if line.startswith("```"):
-                line = line.strip("`").strip()
-                if line.startswith("json"):
-                    line = line[4:].strip()
-            try:
-                obj = json.loads(line)
-                results.append(obj)
-            except json.JSONDecodeError:
-                # Try to find JSON object within the line
-                start = line.find("{")
-                end = line.rfind("}")
-                if start != -1 and end != -1 and end > start:
-                    try:
-                        obj = json.loads(line[start : end + 1])
-                        results.append(obj)
-                    except json.JSONDecodeError:
-                        results.append(None)
-                else:
-                    results.append(None)
-
-        # Pad to match input length
-        while len(results) < len(texts):
-            results.append(None)
-        return results[: len(texts)]
+        return self._parse_response_lines(response_text, len(texts))

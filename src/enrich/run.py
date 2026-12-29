@@ -30,6 +30,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("enrich.run")
 
+PROMPT_VERSION = "v1"
+
 
 def _load_staging(staging_path: Path) -> pd.DataFrame:
     """Load staged reviews parquet."""
@@ -50,6 +52,8 @@ def _enrich_sentiment_batch(
     """Enrich sentiment for a batch of rows.
 
     Returns dict mapping row index -> sentiment result dict.
+    Sentiment results are always produced (local model) and never depend on
+    remote language/topics enrichment.
     """
     results: dict[int, dict[str, Any]] = {}
     texts: list[str | None] = []
@@ -63,7 +67,8 @@ def _enrich_sentiment_batch(
 
         # Cache lookup
         cache_status, cached_result = cache.lookup(
-            review_id, "sentiment", config.local_sentiment_model, text
+            review_id, "sentiment", config.local_sentiment_model, text,
+            prompt_version=PROMPT_VERSION,
         )
         if cache_status == "A1":
             results[idx] = cached_result
@@ -111,14 +116,16 @@ def _enrich_sentiment_batch(
                     "model": config.local_sentiment_model,
                     "error": "validation_failed",
                     "status": "quarantined",
+                    "prompt_version": PROMPT_VERSION,
                 }
                 continue
             sentiment_result = retry_result
 
+        cleaned["prompt_version"] = PROMPT_VERSION
         results[idx] = cleaned
         cache.store(
             review_id, "sentiment", config.local_sentiment_model, text, cleaned,
-            status="valid",
+            status="valid", prompt_version=PROMPT_VERSION,
         )
 
     return results
@@ -134,6 +141,7 @@ def _enrich_language_topics_batch(
     """Enrich language_and_topics for a batch of rows via Gemini.
 
     Returns dict mapping row index -> result dict.
+    Each row's result is independent - if one fails, others still succeed.
     """
     results: dict[int, dict[str, Any]] = {}
     texts: list[str] = []
@@ -146,7 +154,8 @@ def _enrich_language_topics_batch(
 
         # Cache lookup
         cache_status, cached_result = cache.lookup(
-            review_id, "language_and_topics", config.model, text
+            review_id, "language_and_topics", config.model, text,
+            prompt_version=PROMPT_VERSION,
         )
         if cache_status == "A1":
             results[idx] = cached_result
@@ -184,6 +193,7 @@ def _enrich_language_topics_batch(
                 "model": config.model,
                 "error": "no_response",
                 "status": "quarantined",
+                "prompt_version": PROMPT_VERSION,
             }
             continue
 
@@ -234,6 +244,7 @@ def _enrich_language_topics_batch(
                 "model": config.model,
                 "error": "validation_failed",
                 "status": "quarantined",
+                "prompt_version": PROMPT_VERSION,
             }
             continue
 
@@ -245,11 +256,12 @@ def _enrich_language_topics_batch(
             "topics_confidence": topics_cleaned["confidence"],
             "model": config.model,
             "status": "valid",
+            "prompt_version": PROMPT_VERSION,
         }
         results[idx] = merged
         cache.store(
             review_id, "language_and_topics", config.model, text, merged,
-            status="valid",
+            status="valid", prompt_version=PROMPT_VERSION,
         )
 
     return results
@@ -366,7 +378,6 @@ def main() -> None:
         return
 
     # 6. Initialize models (only when actually enriching)
-    # Local sentiment raises RuntimeError if transformers/torch missing
     t0 = time.time()
     sentiment_model = LocalSentiment(config.local_sentiment_model)
     t_sentiment_init = time.time() - t0
@@ -387,7 +398,7 @@ def main() -> None:
     # Prepare row list for batch processing
     uncached_rows = [(idx, df.loc[idx]) for idx in uncached_indices]
 
-    # Stage 1: Batch sentiment
+    # Stage 1: Batch sentiment (local, always succeeds)
     t0 = time.time()
     sentiment_results = _enrich_sentiment_batch(
         uncached_rows, cache, sentiment_model, config, quarantine
@@ -402,6 +413,7 @@ def main() -> None:
     t_gemini = time.time() - t0
 
     # 8. Merge results back into enriched rows
+    # Each row gets sentiment (always available) and language/topics (may be None if quarantined)
     enriched_rows: list[dict[str, Any]] = []
     for idx in uncached_indices:
         row = df.loc[idx]
@@ -414,15 +426,16 @@ def main() -> None:
             "text_hash": text_hash,
         }
 
-        # Sentiment result
+        # Sentiment result - always present (local model)
         s_res = sentiment_results.get(idx, {})
         merged["sentiment"] = s_res.get("sentiment")
         merged["sentiment_confidence"] = s_res.get("confidence")
         merged["sentiment_model"] = s_res.get("model")
         merged["sentiment_error"] = s_res.get("error")
         merged["sentiment_status"] = s_res.get("status", "valid")
+        merged["prompt_version"] = PROMPT_VERSION
 
-        # Language + topics result
+        # Language + topics result - may be None if quarantined
         lt_res = lang_topic_results.get(idx, {})
         merged["language"] = lt_res.get("language")
         merged["language_confidence"] = lt_res.get("language_confidence")

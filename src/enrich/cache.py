@@ -46,18 +46,31 @@ class EnrichCache:
                     result_json TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'valid',
                     created_at TEXT NOT NULL,
-                    PRIMARY KEY (review_id, task, model_name, text_hash)
+                    prompt_version TEXT NOT NULL DEFAULT 'v1',
+                    PRIMARY KEY (review_id, task, model_name, text_hash, prompt_version)
                 )
                 """
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_cache_lookup "
-                "ON enrich_cache(review_id, task, model_name, text_hash)"
+                "ON enrich_cache(review_id, task, model_name, text_hash, prompt_version)"
             )
+            # Migrate old cache entries: set prompt_version to 'v1' where null
+            try:
+                conn.execute(
+                    "UPDATE enrich_cache SET prompt_version = 'v1' WHERE prompt_version IS NULL"
+                )
+            except sqlite3.OperationalError:
+                pass  # Column may not exist yet in very old DBs
             conn.commit()
 
     def lookup(
-        self, review_id: str, task: str, model_name: str, text: str | None
+        self,
+        review_id: str,
+        task: str,
+        model_name: str,
+        text: str | None,
+        prompt_version: str = "v1",
     ) -> tuple[str, dict[str, Any] | None]:
         """Look up a cached result.
 
@@ -72,9 +85,9 @@ class EnrichCache:
                 """
                 SELECT result_json, status FROM enrich_cache
                 WHERE review_id = ? AND task = ? AND model_name = ?
-                  AND text_hash = ?
+                  AND text_hash = ? AND prompt_version = ?
                 """,
-                (review_id, task, model_name, h),
+                (review_id, task, model_name, h, prompt_version),
             ).fetchone()
 
         if row is None:
@@ -96,6 +109,7 @@ class EnrichCache:
         text: str | None,
         result: dict[str, Any],
         status: str = "valid",
+        prompt_version: str = "v1",
     ) -> None:
         """Store an enrichment result in the cache.
 
@@ -113,8 +127,8 @@ class EnrichCache:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO enrich_cache
-                (review_id, task, model_name, text_hash, result_json, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                (review_id, task, model_name, text_hash, result_json, status, created_at, prompt_version)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     review_id,
@@ -124,6 +138,7 @@ class EnrichCache:
                     json.dumps(result, ensure_ascii=False),
                     status,
                     now,
+                    prompt_version,
                 ),
             )
             conn.commit()
