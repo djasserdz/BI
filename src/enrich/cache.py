@@ -3,7 +3,11 @@
 Cache statuses:
   A1 - cached result exists, skip entirely
   A2 - cached result valid, reuse without API call
-  A3 - not cached or text changed (hash differs), send to enrichment
+  A3 - not cached or text hash changed (needs enrichment)
+
+Thread-safe: all write operations are serialized with a threading.Lock.
+Connections are opened per-operation with timeout=30.0, WAL journal mode,
+synchronous=NORMAL, and busy_timeout=30000 to survive btrfs disk I/O errors.
 """
 
 from __future__ import annotations
@@ -11,7 +15,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -32,12 +38,19 @@ class EnrichCache:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        """Create a connection with timeout and WAL mode for concurrent access."""
+        """Create a connection with timeout, WAL mode, and synchronous=NORMAL.
+
+        All connections are short-lived (opened per operation, closed immediately)
+        to avoid sharing connections across threads and to survive btrfs WAL
+        issues on containerized/virtualized filesystems.
+        """
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=30000")
         return conn
 
@@ -118,9 +131,10 @@ class EnrichCache:
         status: str = "valid",
         prompt_version: str = "v1",
     ) -> None:
-        """Store an enrichment result in the cache.
+        """Store a single enrichment result in the cache.
 
         Only stores validated `ok` results. Never stores fallback/error/quarantined rows.
+        Serialized with self._lock to avoid concurrent write conflicts on btrfs.
         """
         if status != "valid":
             logger.warning(
@@ -128,27 +142,50 @@ class EnrichCache:
                 status, review_id, task,
             )
             return
-        h = _text_hash(text)
+        self.store_batch([(review_id, task, model_name, text, result, status, prompt_version)])
+
+    def store_batch(
+        self,
+        records: list[tuple[str, str, str, str | None, dict[str, Any], str, str]],
+    ) -> None:
+        """Store multiple enrichment results in a single transaction.
+
+        Each record is a tuple of:
+          (review_id, task, model_name, text, result_dict, status, prompt_version)
+
+        Only records with status="valid" are stored. All inserts happen inside
+        one transaction via executemany to minimize fsync pressure on btrfs.
+        """
+        valid_records = []
         now = datetime.now(timezone.utc).isoformat()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO enrich_cache
-                (review_id, task, model_name, text_hash, result_json, status, created_at, prompt_version)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    review_id,
-                    task,
-                    model_name,
-                    h,
-                    json.dumps(result, ensure_ascii=False),
-                    status,
-                    now,
-                    prompt_version,
-                ),
-            )
-            conn.commit()
+        for review_id, task, model_name, text, result, status, prompt_version in records:
+            if status != "valid":
+                logger.warning(
+                    "Refusing to cache non-valid status=%s for review=%s task=%s",
+                    status, review_id, task,
+                )
+                continue
+            h = _text_hash(text)
+            valid_records.append((
+                review_id, task, model_name, h,
+                json.dumps(result, ensure_ascii=False),
+                status, now, prompt_version,
+            ))
+
+        if not valid_records:
+            return
+
+        with self._lock:
+            with self._connect() as conn:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO enrich_cache
+                    (review_id, task, model_name, text_hash, result_json, status, created_at, prompt_version)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    valid_records,
+                )
+                conn.commit()
 
     def count_cached(self) -> int:
         """Return total number of cached entries."""

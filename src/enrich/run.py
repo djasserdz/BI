@@ -59,6 +59,7 @@ def _enrich_sentiment_batch(
     texts: list[str | None] = []
     row_indices: list[int] = []
     row_texts: list[str] = []
+    cache_records: list[tuple[str, str, str, str | None, dict[str, Any], str, str]] = []
 
     for idx, row in rows:
         review_id = str(row["review_id"])
@@ -123,10 +124,13 @@ def _enrich_sentiment_batch(
 
         cleaned["prompt_version"] = PROMPT_VERSION
         results[idx] = cleaned
-        cache.store(
+        cache_records.append((
             review_id, "sentiment", config.local_sentiment_model, text, cleaned,
-            status="valid", prompt_version=PROMPT_VERSION,
-        )
+            "valid", PROMPT_VERSION,
+        ))
+
+    # Batch write all valid cache records in one transaction
+    cache.store_batch(cache_records)
 
     return results
 
@@ -146,6 +150,7 @@ def _enrich_language_topics_batch(
     results: dict[int, dict[str, Any]] = {}
     texts: list[str] = []
     row_meta: list[tuple[int, str, str]] = []  # (idx, review_id, text)
+    cache_records: list[tuple[str, str, str, str | None, dict[str, Any], str, str]] = []
 
     for idx, row in rows:
         review_id = str(row["review_id"])
@@ -259,10 +264,13 @@ def _enrich_language_topics_batch(
             "prompt_version": PROMPT_VERSION,
         }
         results[idx] = merged
-        cache.store(
+        cache_records.append((
             review_id, "language_and_topics", config.model, text, merged,
-            status="valid", prompt_version=PROMPT_VERSION,
-        )
+            "valid", PROMPT_VERSION,
+        ))
+
+    # Batch write all valid cache records in one transaction
+    cache.store_batch(cache_records)
 
     return results
 

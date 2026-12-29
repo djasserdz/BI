@@ -4,13 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-import os
 from typing import Any
-
-# Force CPU-only execution to avoid PyTorch CUDA clock errors
-# in virtualized/container environments (ApproximateClockToUnixTimeConverter).
-os.environ["CUDA_VISIBLE_DEVICES"] = ""
-os.environ["TORCH_CUDA_LAUNCH_BLOCKING"] = "1"
 
 logger = logging.getLogger("enrich.local_sentiment")
 
@@ -36,12 +30,14 @@ _REQUIRED_DEPS = ("transformers", "torch")
 class LocalSentiment:
     """Wrapper around alger-ia/dziribert_sentiment for local sentiment inference.
 
-    Raises RuntimeError if transformers or torch is unavailable — no silent fallback.
+    Tries CUDA first, falls back to CPU if the CUDA clock fails (common in
+    some containerized/virtualized environments).
     """
 
     def __init__(self, model_name: str = "alger-ia/dziribert_sentiment") -> None:
         self.model_name = model_name
         self._pipeline = None
+        self._device: int | str = -1  # -1 = CPU, 0+ = CUDA device index
         self._check_deps()
         self._init_model()
 
@@ -55,18 +51,58 @@ class LocalSentiment:
             )
 
     def _init_model(self) -> None:
-        """Lazy-load the transformers pipeline."""
+        """Lazy-load the transformers pipeline.
+
+        Attempts CUDA (device=0) first. If the CUDA clock fails
+        (ApproximateClockToUnixTimeConverter error, common on some
+        containerized/virtualized hosts), falls back to CPU (device=-1).
+        """
+        import torch
+
+        cuda_available = torch.cuda.is_available()
+        device = 0 if cuda_available else -1
+
         try:
             from transformers import pipeline  # type: ignore
 
             self._pipeline = pipeline(
-                "sentiment-analysis", model=self.model_name
+                "sentiment-analysis",
+                model=self.model_name,
+                device=device,
             )
-            logger.info("Local sentiment model loaded: %s", self.model_name)
+            self._device = device
+            device_name = "CUDA" if device >= 0 else "CPU"
+            logger.info(
+                "Local sentiment model loaded: %s on %s", self.model_name, device_name
+            )
         except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(
-                f"Failed to load local sentiment model '{self.model_name}': {exc}"
-            ) from exc
+            if device >= 0:
+                # CUDA failed (likely clock error), fall back to CPU
+                logger.warning(
+                    "CUDA inference failed (%s), falling back to CPU", exc
+                )
+                try:
+                    from transformers import pipeline  # type: ignore
+
+                    self._pipeline = pipeline(
+                        "sentiment-analysis",
+                        model=self.model_name,
+                        device=-1,
+                    )
+                    self._device = -1
+                    logger.info(
+                        "Local sentiment model loaded: %s on CPU (fallback)",
+                        self.model_name,
+                    )
+                except Exception as exc2:  # noqa: BLE001
+                    raise RuntimeError(
+                        f"Failed to load local sentiment model '{self.model_name}' "
+                        f"on CUDA ({exc}) and CPU ({exc2})"
+                    ) from exc2
+            else:
+                raise RuntimeError(
+                    f"Failed to load local sentiment model '{self.model_name}': {exc}"
+                ) from exc
 
     def predict(self, text: str | None) -> dict[str, Any]:
         """Predict sentiment for a single text.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,11 @@ class EnrichConfig:
         self.rpm: int = int(enrich.get("rpm", 15))
         self.rpd: int = int(enrich.get("rpd", 1500))
         self.batch_size: int = int(enrich.get("batch_size", 25))
-        self.cache_path: Path = Path(enrich.get("cache_path", "data/enrich_cache.sqlite"))
+        # Allow ENRICH_CACHE_PATH env override (e.g., /tmp/enrich_cache.sqlite if btrfs/WAL misbehaves)
+        env_cache_path = os.environ.get("ENRICH_CACHE_PATH")
+        self.cache_path: Path = Path(
+            env_cache_path or enrich.get("cache_path", "data/enrich_cache.sqlite")
+        )
         self.quarantine_path: Path = Path(
             enrich.get("quarantine_path", "data/quarantined")
         )
