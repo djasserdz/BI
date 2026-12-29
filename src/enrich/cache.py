@@ -34,8 +34,15 @@ class EnrichCache:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
+    def _connect(self) -> sqlite3.Connection:
+        """Create a connection with timeout and WAL mode for concurrent access."""
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        return conn
+
     def _init_db(self) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS enrich_cache (
@@ -80,7 +87,7 @@ class EnrichCache:
           - ("A3", None) if not cached or text hash changed (needs enrichment)
         """
         h = _text_hash(text)
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 """
                 SELECT result_json, status FROM enrich_cache
@@ -123,7 +130,7 @@ class EnrichCache:
             return
         h = _text_hash(text)
         now = datetime.now(timezone.utc).isoformat()
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO enrich_cache
@@ -145,6 +152,6 @@ class EnrichCache:
 
     def count_cached(self) -> int:
         """Return total number of cached entries."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT COUNT(*) FROM enrich_cache").fetchone()
             return row[0] if row else 0
