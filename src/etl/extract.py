@@ -197,16 +197,72 @@ def extract_source2_reviews_inc(
     return records
 
 
+def _to_float(value: Any) -> Any:
+    """Convert a value to float, returning None if not convertible."""
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (ValueError, TypeError):
+        return None
+
+
+def _to_int(value: Any) -> Any:
+    """Convert a value to int, returning None if not convertible."""
+    if value is None:
+        return None
+    try:
+        return int(float(value))
+    except (ValueError, TypeError):
+        return None
+
+
+def _map_csv_row_to_source3(row: dict[str, Any], app_names: dict[str, str]) -> dict[str, Any] | None:
+    """Map a daily_app_statistics.csv row to the canonical Source 3 schema.
+
+    CSV columns: app_id, snapshot_date, collected_at, installs, average_score,
+    total_ratings, total_reviews, app_version, star_1_count..star_5_count, source
+    """
+    pkg = _clean_none(row.get("app_id"))
+    if pkg is None:
+        return None
+
+    return {
+        "package_id": pkg,
+        "app_name": app_names.get(pkg, pkg),
+        "snapshot_date": _clean_none(row.get("snapshot_date")),
+        "real_installs": _to_int(row.get("installs")),
+        "score": _to_float(row.get("average_score")),
+        "ratings_total": _to_int(row.get("total_ratings")),
+        "ratings_1": _to_int(row.get("star_1_count")),
+        "ratings_2": _to_int(row.get("star_2_count")),
+        "ratings_3": _to_int(row.get("star_3_count")),
+        "ratings_4": _to_int(row.get("star_4_count")),
+        "ratings_5": _to_int(row.get("star_5_count")),
+        "reviews_count": _to_int(row.get("total_reviews")),
+        "version": _clean_none(row.get("app_version")),
+        "collected_at_utc": _clean_none(row.get("collected_at")),
+        "country": "dz",
+        "source_origin": _clean_none(row.get("source", "source3_daily_metrics_csv")),
+    }
+
+
 def extract_source3_daily_metrics(
     daily_metrics_dir: Path, package_ids: list[str], app_names: dict[str, str]
 ) -> list[dict[str, Any]]:
-    """Extract Source 3 daily metric snapshot JSONL files."""
+    """Extract Source 3 daily metric snapshots from JSONL and CSV files.
+
+    Reads:
+      - daily_*.jsonl (automated cron snapshots)
+      - daily_app_statistics.csv (peer-provided daily statistics with 10-day history)
+    """
     records: list[dict[str, Any]] = []
 
     if not daily_metrics_dir.exists():
         logger.warning("daily_metrics directory missing: %s", daily_metrics_dir)
         return records
 
+    # --- JSONL files ---
     for jsonl_path in sorted(daily_metrics_dir.glob("daily_*.jsonl")):
         with jsonl_path.open("r", encoding="utf-8") as f:
             for line in f:
@@ -245,6 +301,23 @@ def extract_source3_daily_metrics(
                         "source_origin": _clean_none(rec.get("source", "source3_daily_metrics")),
                     }
                 )
+
+    # --- CSV file (daily_app_statistics.csv) ---
+    csv_path = daily_metrics_dir / "daily_app_statistics.csv"
+    if csv_path.exists():
+        import csv
+
+        with csv_path.open("r", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                mapped = _map_csv_row_to_source3(row, app_names)
+                if mapped is None:
+                    continue
+                if mapped["package_id"] not in package_ids:
+                    continue
+                records.append(mapped)
+
+        logger.info("Extracted Source 3 CSV records from %s", csv_path)
 
     logger.info("Extracted %d Source 3 daily metric records", len(records))
     return records

@@ -1,6 +1,6 @@
 # Team_Number_BI_Project
 
-Business intelligence project for DZ Pulse telecom apps data.
+Business intelligence project for DZ Pulse telecom apps data — TEL sector.
 
 ## Structure
 
@@ -9,20 +9,29 @@ Team_Number_BI_Project/
 ├── README.md
 ├── requirements.txt
 ├── config/
-│   └── tel_apps.yaml
+│   └── tel_apps.yaml          # TEL apps config (4 apps, enrichment settings)
 ├── data/
 │   ├── raw/
-│   │   ├── archive/              # extracted dzpulse_archive (v1/, v2/, apps_reference.csv)
-│   │   ├── reviews_inc/          # Source 2 incremental pulls (Dec 1, 2026+)
-│   │   ├── daily_metrics/        # Source 3 automated snapshots (country="dz")
-│   │   └── peer_daily_metrics/   # optional friend-contributed snapshots (quarantined)
-│   └── warehouse/
-│       └── dz_pulse.duckdb
+│   │   ├── archive/           # Source 1: dzpulse_archive (v1/, v2/, apps_reference.csv)
+│   │   ├── reviews_inc/       # Source 2: incremental reviews (Dec 1, 2026+)
+│   │   ├── daily_metrics/     # Source 3: daily snapshots (JSONL + daily_app_statistics.csv)
+│   │   └── peer_daily_metrics/# optional friend-contributed snapshots (quarantined)
+│   ├── staging/               # ETL output (Parquet)
+│   ├── warehouse/             # DuckDB warehouse (.duckdb)
+│   ├── briefs/                # Monthly market briefs (HTML + fact sheet JSON)
+│   ├── enrich_cache.sqlite    # AI enrichment cache
+│   └── quarantined/           # Invalid enrichment rows
 ├── scripts/
-│   ├── collect_reviews_inc.py
-│   └── collect_daily_metrics.py
-└── src/
-    └── etl/
+│   ├── collect_daily_metrics.py   # Source 3 automated collection (cron)
+│   └── collect_reviews_inc.py     # Source 2 incremental collection
+├── src/
+│   ├── etl/                   # ETL pipeline (extract, normalize, validate, load)
+│   ├── enrich/                # AI enrichment (sentiment, language, topics)
+│   ├── warehouse/             # DuckDB warehouse + KPI SQL queries
+│   ├── brief/                 # Monthly market brief generator
+│   ├── dashboard/             # Streamlit dashboard
+│   └── pipeline.py            # Unified pipeline entry point
+└── .env                       # GOOGLE_API_KEY
 ```
 
 ## Setup
@@ -31,109 +40,115 @@ Team_Number_BI_Project/
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+export GOOGLE_API_KEY="your-key"   # or add to .env
 ```
 
-## Data sources
+## Running the Pipeline
 
-- **Source 1 (archive):** `data/raw/archive/` — extracted `dzpulse_archive` with `v1/`, `v2/`, and `apps_reference.csv`.
-- **Source 2 (reviews incremental):** `data/raw/reviews_inc/` — populated by `scripts/collect_reviews_inc.py`.
-- **Source 3 (daily metrics):** `data/raw/daily_metrics/` — automated snapshots for `country="dz"`, populated by `scripts/collect_daily_metrics.py`.
-- **Peer daily metrics:** `data/raw/peer_daily_metrics/` — optional friend-contributed snapshots (quarantined).
-- **Warehouse:** `data/warehouse/dz_pulse.duckdb` — DuckDB warehouse built by the ETL in `src/etl/`.
-- **Staging:** `data/staging/` — validated Parquet/CSV artifacts produced by the ETL (gitignored).
-
-## ETL pipeline (`src/etl/`)
-
-Single-command entry point:
+### Full pipeline (ETL → Enrich → Warehouse → Brief)
 
 ```bash
-python -m etl.run --config config/tel_apps.yaml
+cd /home/djasser/Projects/BL
+source .venv/bin/activate
+export GOOGLE_API_KEY="$(grep GOOGLE_API_KEY .env | cut -d= -f2)"
+PYTHONPATH=src python3 -m pipeline
 ```
 
-Pipeline stages:
+### Step-by-step
 
-1. **Extract** — reads v1 CSV archive, v2 JSONL archive, Source 2 incremental reviews, Source 3 daily metrics, and optional peer snapshots.
-2. **Normalize** — converts v1 (`DD/MM/YYYY HH:MM:SS`, Africa/Algiers) and v2 (Unix UTC) timestamps into canonical Africa/Algiers ISO-8601; normalizes "N/A" and blank replies to null; drops `lang_bucket` as a language label (kept only as scrape metadata).
-3. **Deduplicate** — reviews deduplicated by `review_id`, keeping the latest `at_algiers` timestamp.
-4. **Validate** — 6 blocking quality gates (ratings in [1,5], no future timestamps, non-null review_id + valid TEL package_id, non-negative counts, daily metrics uniqueness per `(package_id, snapshot_date, source_origin)`, country == "dz"). Aborts on any failure.
-5. **Load** — writes `data/staging/reviews_canonical.parquet` and `data/staging/daily_metrics_canonical.parquet` for incremental AI enrichment (Step 3).
-
-CLI options:
-- `--config` — path to `tel_apps.yaml` (default: `config/tel_apps.yaml`)
-- `--staging-dir` — output directory (default: `data/staging/`)
-- `--format` — `parquet` or `csv` (default: `parquet`)
-
-## Git workflow & branching
-
-This repo uses one branch per feature. Create a new branch from `main` for each new feature, push the branch, open a PR, merge into `main`, then delete the branch:
-
-```
-main                        # stable, protected default branch
-├── feature/freeze-4-tel-targets      # config/tel_apps.yaml locked to 4 TEL apps
-├── feature/source-2-reviews-inc      # scripts/collect_reviews_inc.py + checkpoint
-├── feature/source-3-daily-metrics    # scripts/collect_daily_metrics.py + scheduler
-└── feature/peer-data-quarantine      # .gitignore + peer data handling policy
-```
-
-### Adding a new feature
-
+**1. ETL pipeline** (extract, normalize, validate, load staging):
 ```bash
-# 1. Start from main
-git checkout main
-git pull origin main
-
-# 2. Create a feature branch
-git checkout -b feature/<feature-name>
-
-# 3. Implement, test, commit
-git add -A
-git commit -m "feat: <description>"
-
-# 4. Push the branch to GitHub
-git push -u origin feature/<feature-name>
-
-# 5. Open a PR on GitHub, review, merge into main
-
-# 6. Delete the feature branch (local + remote)
-git checkout main
-git branch -d feature/<feature-name>
-git push origin --delete feature/<feature-name>
+PYTHONPATH=src python3 -m etl.run --config config/tel_apps.yaml
 ```
 
-### `.gitignore`
+**2. AI enrichment** (sentiment local + language/topics via Gemini):
+```bash
+PYTHONPATH=src python3 -m enrich --config config/tel_apps.yaml
+```
+Options: `--pilot-per-app 25` (test), `--tasks sentiment`, `--tasks language_and_topics`
 
-Generated and machine-specific files are excluded from version control:
+**3. Data warehouse** (DuckDB star schema):
+```bash
+PYTHONPATH=src python3 -c "
+from warehouse.build import load_from_staging
+from pathlib import Path
+load_from_staging()
+"
+```
 
-- `.venv/` — virtual environment
-- `data/warehouse/*.duckdb` — binary DuckDB warehouse (generated locally)
-- `data/raw/reviews_inc/*.jsonl` + `.checkpoint.json` — Source 2 output (generated by scraper)
-- `data/raw/daily_metrics/*.jsonl` — Source 3 output (generated by cron/scheduler)
-- `data/raw/peer_daily_metrics/*` — quarantined peer-contributed files (never committed)
-- `data/staging/*.parquet`, `data/staging/*.csv` — ETL staging artifacts (generated locally)
-- `logs/*.log` — cron/systemd logs
-- `crontab.daily_metrics`, `collect_daily_metrics.service`, `collect_daily_metrics.timer` — local scheduler config
+**4. Monthly brief** (HTML report):
+```bash
+PYTHONPATH=src python3 -c "
+from brief.build import generate_brief
+from pathlib import Path
+generate_brief()
+"
+```
 
-## Source 1 archive verification (frozen 4 TEL targets)
+**5. Dashboard** (Streamlit):
+```bash
+PYTHONPATH=src streamlit run src/dashboard/app.py
+```
 
-Verified against `config/tel_apps.yaml` — do **not** edit files under `data/raw/archive/` in place:
+## Data Sources
 
-| App | Package ID | `apps_reference.csv` | `v1/reviews_<pkg>.csv` | `v2/` JSONL |
-|-----|-----------|---------------------|------------------------|-------------|
-| Djezzy | `com.djezzy.internet` | ✅ | ✅ | May–Nov 2026 |
-| My Ooredoo Algeria | `com.algeria.selfcare.app.android` | ✅ | ✅ | May–Nov 2026 |
-| MobilisCare | `dz.mobilis.mcare` | ✅ | ✅ | May–Nov 2026 |
-| MY IDOOM | `com.at.dz` | ✅ | ✅ | May–Nov 2026 |
+| Source | Description | Status |
+|--------|-------------|--------|
+| Source 1: Archive | v1 CSV + v2 JSONL (Jan 2025 – Nov 2026) | ✅ Integrated |
+| Source 2: New reviews | `google-play-scraper`, country="dz", incremental | ✅ Script ready |
+| Source 3: Daily figures | `daily_app_statistics.csv` (10 days, Dec 20–29) + JSONL snapshots | ✅ Integrated |
 
-## Peer shared daily data — quarantine policy (10-day requirement)
+## TEL Apps (4)
 
-Sharing snapshots with peers on the same course can create grading/integrity questions if it looks like copy-pasted work. Peer data is kept strictly isolated and auditable:
+| App | Package ID |
+|-----|-----------|
+| Djezzy | com.djezzy.internet |
+| My Ooredoo Algeria | com.algeria.selfcare.app.android |
+| MobilisCare | dz.mobilis.mcare |
+| MY IDOOM | com.at.dz |
 
-1. **Quarantine it:** Friend-contributed files go in `data/raw/peer_daily_metrics/` **only**. Each file must include a `source_origin` and `contributor_tag` column identifying who provided it and when. Never overwrite or merge into your own `data/raw/daily_metrics/` (your cron/scheduler output).
+## Warehouse Schema (Star Schema)
 
-2. **Verify schema & country:** Before accepting a peer file, confirm it contains exactly the Source 3 fields:
-   `realInstalls`, `score`, `ratings`, `ratings_1`–`ratings_5`, `reviews`, `version`, `collected_at_utc`, `country`
-   The `country` field must equal `"dz"`. Google Play figures differ by country and collection timestamp — reject files that don't match.
+**Dimensions:**
+- `dim_app` — app_key, package_id, app_name, sector
+- `dim_date` — date_key, date, year, month, day, day_of_week, is_weekend
+- `dim_language` — language_key, language_code
+- `dim_topic` — topic_key, topic_code
+- `dim_version` — version_key, version_string
 
-3. **Log provenance & disclose:** Record which dates came from your own automated cron/Task Scheduler runs vs. peer exports in your 5-page report and 1-page AI/tooling note. Be ready to show your live scheduler config during the 20-minute defense.
+**Facts:**
+- `fact_reviews` — one row per review (rating, sentiment, app_version, reply_delay, ...)
+- `fact_review_topics` — bridge table: review_key → topic_key (multi-topic without double-counting)
+- `fact_daily_metrics` — one row per app per day (installs, score, ratings_1..5, ...)
 
-4. **Never submit peer files as your own work.** The `data/raw/peer_daily_metrics/` directory is gitignored and excluded from all commits.
+**Design decisions:**
+1. Multi-topic reviews: bridge table `fact_review_topics` — count DISTINCT reviews per topic
+2. Non-additive measures (installs, score): use latest per day, never sum across days
+3. Additive measures (ratings_total, reviews_count): can sum across days
+
+## KPIs (all in SQL)
+
+1. **Satisfaction** — monthly avg rating, net sentiment, app rank 1–4
+2. **Unhappy users** — daily % negative + 7-day moving average
+3. **Developer answers** — % answered, median response time
+4. **Topics** — top 3 topics per month
+5. **Fair comparison** — negative reviews per 100,000 installs
+6. **Custom KPIs:** network issue ratio, version impact, negative reply coverage
+
+**OLAP operations:** roll-up, drill-down, slice, dice, pivot
+
+## Deliverables
+
+- Private GitHub repo: `Team_Number_BI_Project`
+- Invite instructor: `adelfr2009`
+- Email link to: `boughida.adil@gmail.com`
+- Deadline: Monday, January 4, 2027, at 13:00
+- Defense: Tuesday, January 5, 2027, from 8:00
+
+## Repo Contents
+
+- Code + README (install & run instructions)
+- Warehouse file (`.duckdb`), already filled
+- Monthly brief (PDF or HTML)
+- Report (≤5 pages): schema, choices, KPIs with SQL, 3 business insights, member contributions
+- 1 page on AI tool usage

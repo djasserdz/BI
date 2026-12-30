@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from typing import Any
 
@@ -53,8 +54,10 @@ class GeminiClient:
         self._max_consecutive_429s = 3
 
         genai_mod = _get_genai()
-        if api_key:
-            self._client = genai_mod.Client(api_key=api_key)
+        # Resolve API key: parameter > GOOGLE_API_KEY env var
+        resolved_key = api_key or os.environ.get("GOOGLE_API_KEY")
+        if resolved_key:
+            self._client = genai_mod.Client(api_key=resolved_key)
         else:
             self._client = genai_mod.Client()
 

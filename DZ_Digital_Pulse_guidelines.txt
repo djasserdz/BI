@@ -1,0 +1,343 @@
+Dr. Boughida Adil
+
+Project PW: Business Intelligence
+
+Project: “DZ Digital Pulse”
+What do Algerians really say about their mobile apps?
+Course: Business Intelligence (BI)
+Level: 4th Year Artificial Intelligence Engineering
+
+1. The Project
+You are the data team of “Pulse Analytics”, a (fictional) start-up in Algiers that sells market intelligence
+about Algerian digital services.
+Algerians now pay bills, buy internet bundles, order rides and check their university results on mobile
+apps. When something goes wrong, they say it publicly: as of December 2026, BaridiMob alone has
+more than 16 million installs and more than 34,000 written reviews on Google Play.1 These reviews are
+precious but hard to use: they are free text, and they mix Darija (in Arabic or Latin letters), Arabic,
+French and English.
+You work on the four apps of your sector. Your clients are the managers of these apps. They want
+to know what to repair first, and how they compare with the others.
+Your mission: build a complete decision support system for one sector, from the raw reviews to
+answers that a manager can use. A dashboard alone is not enough. Your system must answer questions
+such as:
+• What do our unhappy users complain about most?
+• Do we answer unhappy customers faster than the three other apps?
+• Is our image getting better or worse from month to month?
+How to read this document
+It tells you what is expected and gives the details you cannot guess. How you do it is your decision:
+tools, AI model, schema, topics, design, organization. There is no single correct solution, but you
+must be able to justify every choice at the defense.
+
+Your Sector
+Each team works alone on one sector. Find your team number and your sector in Table 1.
+
+2. The Data: Three Sources
+Source 1: The archive (given to you)
+Real reviews from January 1, 2025 to November 30, 2026, in the file dzpulse_archive.zip (click
+to download it from Google Drive). Read its README first. The files were produced by two versions of
+a collection program (v1 and v2): column names, date formats and time zones are different, and some
+reviews appear more than once.
+
+1
+
+The public store page only shows rounded figures: “10 M+” installs and “100 k avis”, where Google counts every star
+rating, even those without any text. The exact figures are the fields realInstalls, ratings (all star ratings) and reviews
+(written reviews only) returned by google-play-scraper with country="dz", read on December 18, 2026.
+
+1
+
+Dr. Boughida Adil
+
+Project PW: Business Intelligence
+
+Reviews∗
+
+Sector
+
+Teams
+
+App
+
+Package ID (Google Play)
+
+TEL
+
+1, 2, 3, 4, 5
+
+Djezzy
+My Ooredoo Algeria
+MobilisCare
+MY IDOOM (AT)
+
+com.djezzy.internet
+com.algeria.selfcare.app.android
+dz.mobilis.mcare
+com.at.dz
+
+5,673
+12,554
+634
+2,032
+
+6, 7, 8, 9, 10
+
+BaridiMob
+ECCP – Algérie Poste
+MOBILE CPA
+MyBADR
+
+ru.bpc.mobilebank.bpc
+dz.poste.eccp
+com.beyn.sela.cpa
+com.ofss.mybadr
+
+14,056
+1,737
+162
+157
+
+11, 12, 13, 14 Yassir
+temtem
+MAHATATI
+Air Algérie
+
+com.yatechnologies.yassir_rider
+com.temtemone
+com.sogral.mobile
+com.amadeus.merci.ah
+
+13,425
+1,114
+2,234
+868
+
+15, 16, 17, 18 Ouedkniss
+Swiga
+Chargily
+Naftal khadamat
+
+com.ouedkniss.ouedkniss
+com.swiga.swiga
+app.chargily.dz
+com.naftal.apps.naftalkhadamat
+
+333
+1,550
+906
+3,276
+
+19, 20, 21, 22 PROGRES WebEtu
+RetraiteDZ (CNR)
+EL HANAA (CNAS)
+MiyahiMob (ADE)
+
+app.progres.webetu
+dz.cnr.cnr
+dz.cnas.mobile_elhanaa
+com.ade.adese
+
+7,112
+2,550
+1,186
+297
+
+Telecom
+
+PST
+Post & Banking
+
+MOB
+Mobility &
+Transport
+
+COM
+Commerce &
+Daily Services
+
+PUB
+Public Services
+
+Table 1: Sectors, teams and apps. ∗ Distinct reviews in the archive (Source 1), after removing duplicates.
+Sector totals: TEL 20,893; PST 16,112; MOB 17,641; COM 6,065; PUB 11,145.
+
+Source 2: New reviews (you collect them)
+From December 1, 2026 until the deadline, collect the new reviews of your apps with the Python
+package google-play-scraper2 . The country must be Algeria.
+• Incremental loading: each run adds only what is new. Running the program twice must not
+create duplicates. An author can edit a review later: keep the latest version.
+• Check that you really get all the reviews: a mistake here gives no error message.
+• Pause between requests: if you send too many too fast, Google may block your program.
+
+Source 3: Daily figures of your apps (you collect them)
+Here you do not collect reviews, but the public figures of each app, and how they change from day to
+day. Every day, use the same Python package to record, for each of your four apps: the exact number
+of installs, the average score, the number of star ratings (in total, and for each star from 1 to 5), the
+number of written reviews, and the current version. You get one line per app and per day, which lets you
+compute, for example, the new installs of a day.
+• Start on the first day of the project: Google Play only shows the figures of the moment, so a
+missed day can never be recovered. You need at least 10 different days.
+• The collection must run automatically: use a cron job or Windows Task Scheduler, so that you
+do not have to do it by hand every day.
+• Here too, the country must be Algeria: with another country, the score and the number of reviews
+change.
+
+2
+
+https://pypi.org/project/google-play-scraper/
+
+2
+
+Dr. Boughida Adil
+
+Project PW: Business Intelligence
+
+3. What You Must Build
+3.1 An ETL pipeline
+A Python program that extracts, transforms and loads everything. It must use pandas and start with
+one command.
+• Transform: at least one common format for all the sources, no duplicates, one time zone (Algeria),
+missing values handled. This list is not complete: explore your data, find what else must be
+transformed, and explain your choices.
+• Check: after the transformation and before the loading, run at least 5 automatic quality tests
+(e.g., a rating is between 1 and 5, no date in the future). If there is a serious error, the loading
+must not start.
+
+3.2 AI enrichment
+For every review, your system must find:
+• the language: at least Darija in Arabic letters, Darija in Latin letters, Standard Arabic, French
+and English;
+• the sentiment: negative, neutral or positive;
+• the topics: one or more, from a list that you define for your sector (login, SMS code, payment,
+crash, price, network, customer service, . . . ).
+The model is your choice: a large language model, a local model, DziriBERT3 , or a combination. Use a
+ready model: you do not have to train one. No paid service is required: some providers have a free
+API, for example Google Gemini4 . Free offers limit the number of requests per day: calculate the time
+you need before you start. Two rules:
+• Save every AI answer, with the name of the model. The next run sends only new reviews:
+Review
+
+Sentiment
+
+Model
+
+Next run
+
+A1
+A2
+A3
+
+negative
+positive
+—
+
+gemini-3.5-flash-lite
+gemini-3.5-flash-lite
+—
+
+already done: do not send
+already done: do not send
+no answer yet: send
+
+• Check that every answer is one of the values you asked for (e.g., negative, neutral or positive). If
+not, ask again or reject it: never store it.
+
+3.3 A data warehouse
+Use DuckDB5 , a free database made for analysis (OLAP), not for daily transactions (OLTP). This is
+exactly our case: a data warehouse is loaded once per run, then used for analysis. Like SQLite, it is a
+single file, with no server to install, and you use it from Python with SQL. It supports window functions
+(RANK, LAG, . . . ), which you will need for your KPIs.
+Design a star schema with the method of Chapter 3. It needs at least two fact tables: one for the
+reviews and one for the daily figures. The granularity of each fact table, the dimensions and the
+measures are your decision, and you must justify them.
+Your schema must solve these two problems, and you must explain your solutions:
+1. A review can talk about several topics. How do you avoid counting it twice?
+2. Some measures can be added from one day to the next, others cannot (e.g., the total installs).
+Which ones, and what do you do with them?
+3
+
+Algerian dialect, ready to use, sentiment only: https://huggingface.co/alger-ia/dziribert_sentiment
+https://ai.google.dev/gemini-api/docs
+5
+https://duckdb.org/
+4
+
+3
+
+Dr. Boughida Adil
+
+Project PW: Business Intelligence
+
+3.4 KPIs and analysis
+A KPI is a number that helps the manager to decide. Compute these KPIs in SQL, inside the
+warehouse, for each of your four apps:
+1. Satisfaction: for each month, the average rating, the net sentiment (% of positive reviews − % of
+negative reviews) and the rank of the app, from 1st to 4th.
+2. Unhappy users: for each day, the percentage of negative reviews (you define “negative”) and its
+average over the last 7 days (moving average): one bad day is not a crisis.
+3. Answers of the developer: the percentage of reviews that received an answer, and the median
+time to receive it.
+4. Topics: for each month, the 3 topics that users talk about the most.
+5. Fair comparison: negative reviews per 100,000 installs, because a big app always receives more
+complaints than a small one. Use only the days of your daily figures (Source 3).
+6. Your own KPIs: three more, useful for your sector. For each one, say which decision it helps to
+take.
+Also show one example of each OLAP operation: roll-up, drill-down, slice, dice and pivot.
+Small samples: a percentage computed on 2 or 3 reviews means nothing. When there are fewer than 30
+reviews, show a warning next to the percentage, everywhere it appears.
+
+3.5 The monthly market brief
+The manager has no time to read thousands of reviews. So your program writes by itself a short report
+(PDF or HTML) about your four apps during the last complete month: what changed since the
+month before, the 3 most unusual days, the topics that explain them, and 3 recommendations proved by
+numbers.
+Extract of a brief (invented numbers)
+In December, 55% of the reviews of App X were negative, against 30% in November. The most
+unusual day was December 12, with 80% of negative reviews, against 35% on a normal day. On that
+day, 6 reviews out of 10 were about the login. Recommendation: repair the login before adding
+anything new.
+The AI must not invent numbers. An LLM may write the text, but SQL gives every number:
+1. SQL queries compute all the numbers and save them in a list (the “fact sheet”).
+2. The LLM receives this list and writes the text.
+3. Your program checks that every number of the text is in the list. If not, the text is rejected.
+
+3.6 The dashboard
+The brief says what happened last month. The dashboard lets the manager find out why, at any time
+and without knowing SQL. It is interactive, connected to your warehouse, and made with the tool of
+your choice (e.g., Streamlit). It has at least: a row of KPIs, trends over time, a heatmap of topics by app,
+a timeline of the versions, and filters (date, app, language, topic).
+Example of use: the KPIs show that App X has many negative reviews. The trend shows that it
+started on December 12. The heatmap shows the topic: the login. The timeline shows that version 4.2
+was published the day before. In one minute, the manager knows what to repair.
+
+4
+
+Dr. Boughida Adil
+
+Project PW: Business Intelligence
+
+4. Deliverables
+Deadline: Monday, January 4, 2027, at 13:00.
+1. Create a private GitHub repository named Team_Number_BI_Project. Each member must
+commit their own work.
+2. Invite the instructor (adelfr2009) to this repository.
+3. Send the link of this repository by email to boughida.adil@gmail.com. Example of a link:
+https://github.com/your-username/Team_05_BI_Project
+Organize the folders of the repository as you like, but include:
+• the code, and a README that explains how to install and run everything;
+• the warehouse file (.duckdb), already filled;
+• the monthly brief generated by your program (PDF or HTML);
+• a report of 5 pages maximum: your schema, your main choices and why, the KPIs with their
+SQL, 3 business insights, and the contribution of each member;
+• one page on your use of AI tools: which ones, for what, and what you had to correct.
+AI assistants (ChatGPT, Claude, Copilot, . . . ) are allowed and encouraged, but each team may be
+asked about any part of the project.
+Defense: Tuesday, January 5, 2027, from 8:00. A short presentation (a few slides only), then a
+live demo of your project. The instructor will ask a few questions along the way. Everything must fit
+in 20 minutes.
+Note: to work efficiently as a team, share the tasks between the members from the first day. You
+decide how. For example: (1) data collection and ETL; (2) AI enrichment; (3) data warehouse and KPIs;
+(4) monthly brief and dashboard.
+
+5
+
+
