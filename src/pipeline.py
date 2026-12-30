@@ -60,7 +60,14 @@ def main() -> None:
         if args.pilot_per_app is not None:
             enrich_args += ["--pilot-per-app", str(args.pilot_per_app)]
         sys.argv = enrich_args
-        enrich_main()
+        try:
+            enrich_main()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Enrichment step failed (%s). Continuing with cached results "
+                "and fallback enrichment in warehouse load.",
+                exc,
+            )
     else:
         logger.info("Skipping AI enrichment (--skip-enrich)")
 
