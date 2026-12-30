@@ -29,6 +29,7 @@ class EnrichConfig:
             raise ValueError("No 'enrich' section in config/tel_apps.yaml")
 
         self.model: str = enrich.get("model", "gemini-2.5-flash")
+        self.provider: str = enrich.get("provider", "gemini")
         self.local_sentiment_model: str = enrich.get(
             "local_sentiment_model", "alger-ia/dziribert_sentiment"
         )

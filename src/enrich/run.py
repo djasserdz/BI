@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import logging
+import os
+import random
 import sys
 import time
+from collections import Counter
 from typing import Any
 from pathlib import Path
 
@@ -17,6 +20,7 @@ from enrich.config import EnrichConfig
 from enrich.estimator import estimate, print_estimate
 from enrich.gemini_client import GeminiClient, QuotaExhaustedError
 from enrich.local_sentiment import LocalSentiment
+from enrich.openai_client import OpenAICompatibleClient
 from enrich.quarantine import Quarantine
 from enrich.validate import (
     validate_language,
@@ -197,7 +201,12 @@ def _enrich_language_topics_batch(
             # Flush cache for all successfully collected batches so far
             if cache_records:
                 cache.store_batch(cache_records)
-            raise
+                logger.info(
+                    "Flushed %d cached rows before quota exhaustion.",
+                    len(cache_records),
+                )
+            # Exit cleanly without raising - remaining rows stay uncached
+            break
 
         for (idx, review_id, text), result in zip(batch_meta, batch_results):
             if result is None:
@@ -336,6 +345,14 @@ def main() -> None:
         help="Comma-separated list of tasks to enrich (default: all from config). "
              "Example: --tasks language_and_topics",
     )
+    parser.add_argument(
+        "--sample-verify",
+        type=int,
+        default=None,
+        help="Run sample verification: collect N rows with the active provider "
+        "and compare against already-cached Gemini results for those same "
+        "review IDs. Prints agreement/distribution report.",
+    )
     args = parser.parse_args()
 
     # 1. Load config
@@ -370,6 +387,16 @@ def main() -> None:
         else list(config.tasks)
     )
     logger.info("Active tasks: %s", active_tasks)
+
+    # 4.5. Optional sample-verify: compare active provider vs cached Gemini results
+    if args.sample_verify is not None:
+        _run_sample_verify(
+            df=df,
+            cache=EnrichCache(config.cache_path),
+            config=config,
+            sample_size=args.sample_verify,
+        )
+        return
 
     # 5. Determine uncached rows (A3) — uses cache only, no model needed
     cache = EnrichCache(config.cache_path)
@@ -425,14 +452,28 @@ def main() -> None:
         sentiment_model = LocalSentiment(config.local_sentiment_model)
         t_sentiment_init = time.time() - t0
 
-    api_key = None  # Will use GOOGLE_API_KEY env var
+    api_key = None  # Will use GOOGLE_API_KEY or NVIDIA_API_KEY env var
     t0 = time.time()
-    gemini = GeminiClient(
-        model=config.model,
-        rpm=config.rpm,
-        rpd=config.rpd,
-        api_key=api_key,
-    )
+    if config.provider == "openai_compat":
+        gemini = OpenAICompatibleClient(
+            model=config.model,
+            api_key=os.environ.get(
+                "NVIDIA_API_KEY", os.environ.get("OPENAI_API_KEY", "")
+            ),
+            base_url=os.environ.get(
+                "OPENAI_BASE_URL", "https://integrate.api.nvidia.com/v1"
+            ),
+            rpm=config.rpm,
+            rpd=config.rpd,
+            enable_thinking=False,
+        )
+    else:
+        gemini = GeminiClient(
+            model=config.model,
+            rpm=config.rpm,
+            rpd=config.rpd,
+            api_key=api_key,
+        )
     t_gemini_init = time.time() - t0
 
     # 7. Enrich uncached rows
@@ -557,4 +598,152 @@ def main() -> None:
     print(f"  Gemini client init:   {t_gemini_init:.2f}s")
     print(f"  Sentiment inference:  {t_sentiment:.2f}s")
     print(f"  Gemini API calls:     {t_gemini:.2f}s")
+    print("=" * 60)
+
+
+def _run_sample_verify(
+    df: pd.DataFrame,
+    cache: EnrichCache,
+    config: EnrichConfig,
+    sample_size: int,
+) -> None:
+    """Sample-verify: compare active provider vs cached Gemini results.
+
+    Finds rows that already have language_and_topics cached, samples N of them,
+    runs the active provider on those texts, and compares the results against
+    the cached Gemini output.
+    """
+    import random
+
+    # Find rows that have language_and_topics cached
+    cached_rows = []
+    for idx, row in df.iterrows():
+        review_id = str(row["review_id"])
+        text = str(row["content"]) if row["content"] else ""
+        status, cached_result = cache.lookup(
+            review_id, "language_and_topics", config.model, text,
+            prompt_version=PROMPT_VERSION,
+        )
+        if status in ("A1", "A2") and cached_result:
+            cached_rows.append((idx, row, cached_result))
+
+    if not cached_rows:
+        logger.error(
+            "No cached language_and_topics results found for sample-verify."
+        )
+        return
+
+    # Sample N rows
+    sample_size = min(sample_size, len(cached_rows))
+    sampled = random.sample(cached_rows, sample_size)
+
+    logger.info(
+        "Sample verification: %d rows (sampled from %d cached rows)",
+        sample_size,
+        len(cached_rows),
+    )
+
+    # Build provider client
+    provider = config.provider
+    if provider == "openai_compat":
+        client = OpenAICompatibleClient(
+            model=config.model,
+            api_key=os.environ.get(
+                "NVIDIA_API_KEY", os.environ.get("OPENAI_API_KEY", "")
+            ),
+            base_url=os.environ.get(
+                "OPENAI_BASE_URL", "https://integrate.api.nvidia.com/v1"
+            ),
+            rpm=config.rpm,
+            rpd=config.rpd,
+        )
+    else:
+        client = GeminiClient(
+            model=config.model,
+            rpm=config.rpm,
+            rpd=config.rpd,
+            api_key=os.environ.get("GOOGLE_API_KEY"),
+        )
+
+    # Collect texts for batch processing
+    sample_texts = [str(row["content"]) if row["content"] else "" for _, row, _ in sampled]
+    sample_ids = [str(row["review_id"]) for _, row, _ in sampled]
+
+    # Run active provider on sampled texts
+    batch_results = client.enrich_batch(
+        sample_texts,
+        config.language_labels,
+        config.topic_labels,
+        config.allow_language_other,
+    )
+
+    # Compare results
+    agreement_count = 0
+    language_agreement_count = 0
+    topics_agreement_count = 0
+    total_compared = 0
+
+    lang_dist_gemini: Counter = Counter()
+    lang_dist_active: Counter = Counter()
+    topics_dist_gemini: Counter = Counter()
+    topics_dist_active: Counter = Counter()
+
+    for (idx, row, cached_result), result in zip(sampled, batch_results):
+        if result is None:
+            logger.warning("No result for %s in sample-verify", review_id)
+            continue
+
+        total_compared += 1
+
+        cached_lang = cached_result.get("language")
+        cached_topics = cached_result.get("topics", [])
+
+        active_lang = result.get("language")
+        active_topics = result.get("topics", [])
+
+        # Language agreement
+        if cached_lang == active_lang:
+            language_agreement_count += 1
+        lang_dist_gemini[cached_lang] += 1
+        lang_dist_active[active_lang] += 1
+
+        # Topics agreement (as sets)
+        cached_topics_set = set(cached_topics) if cached_topics else set()
+        active_topics_set = set(active_topics) if active_topics else set()
+        if cached_topics_set == active_topics_set:
+            topics_agreement_count += 1
+        topics_dist_gemini.update(cached_topics_set)
+        topics_dist_active.update(active_topics_set)
+
+        if cached_lang == active_lang and cached_topics_set == active_topics_set:
+            agreement_count += 1
+
+    # Print report
+    print("\n" + "=" * 60)
+    print("SAMPLE VERIFICATION REPORT")
+    print("=" * 60)
+    print(f"Provider: {config.provider}")
+    print(f"Model: {config.model}")
+    print(f"Sample size: {total_compared}")
+    print()
+    print(f"Language agreement: {language_agreement_count}/{total_compared} "
+          f"({100.0 * language_agreement_count / max(total_compared, 1):.1f}%%)")
+    print(f"Topics agreement: {topics_agreement_count}/{total_compared} "
+          f"({100.0 * topics_agreement_count / max(total_compared, 1):.1f}%%)")
+    print(f"Overall agreement: {agreement_count}/{total_compared} "
+          f"({100.0 * agreement_count / max(total_compared, 1):.1f}%%)")
+    print()
+    print("Language distribution (Gemini vs Active):")
+    all_langs = set(lang_dist_gemini.keys()) | set(lang_dist_active.keys())
+    for lang in sorted(all_langs):
+        g = lang_dist_gemini.get(lang, 0)
+        a = lang_dist_active.get(lang, 0)
+        print(f"  {lang:15s}: Gemini={g:3d}, Active={a:3d}")
+    print()
+    print("Topics distribution (Gemini vs Active):")
+    all_topics = set(topics_dist_gemini.keys()) | set(topics_dist_active.keys())
+    for topic in sorted(all_topics):
+        g = topics_dist_gemini.get(topic, 0)
+        a = topics_dist_active.get(topic, 0)
+        print(f"  {topic:20s}: Gemini={g:3d}, Active={a:3d}")
     print("=" * 60)
