@@ -195,7 +195,8 @@ def _enrich_language_topics_batch(
         except QuotaExhaustedError:
             logger.error("Quota exhausted. Stopping language/topics enrichment.")
             # Flush cache for all successfully collected batches so far
-            cache.store_batch(cache_records)
+            if cache_records:
+                cache.store_batch(cache_records)
             raise
 
         for (idx, review_id, text), result in zip(batch_meta, batch_results):
